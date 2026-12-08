@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"strconv"
@@ -69,7 +70,10 @@ func poolWork(ctx context.Context, cfg *config.Config, files string, retries int
 	if cfg.OIDC {
 		mint = cfg.RequestSchedulerOIDCToken
 	}
-	client := api.NewClient(api.ClientConfig{OrganizationSlug: cfg.OrganizationSlug, ServerBaseURL: cfg.ServerBaseURL, TokenProvider: refreshingPoolToken(cfg.AccessToken, mint, cfg.OIDCLifetime)})
+	client := api.NewClient(api.ClientConfig{
+		ServerBaseURL: cfg.ServerBaseURL, SchedulerBaseURL: cfg.SchedulerBaseURL,
+		OrganizationSlug: cfg.OrganizationSlug, TokenProvider: refreshingPoolToken(cfg.AccessToken, mint, cfg.OIDCLifetime),
+	})
 	pool, err := ResolvePool(ctx, cfg, files, client, true)
 	if err != nil {
 		return poolExecFallback(ctx, cfg, err, files, retries, run)
@@ -81,9 +85,27 @@ func poolWork(ctx context.Context, cfg *config.Config, files string, retries int
 		return fmt.Errorf("test pool %s has unsupported state %q", pool.ID, pool.State)
 	}
 	var checkJob func(context.Context) (bool, error)
+	var scheduler poolScheduler = client
+	var retry *jobRetryScheduler
 	if cfg.JobID != "" {
+		retried := cfg.JobRetryCount > 0
 		checkJob = func(ctx context.Context) (bool, error) {
-			return client.WaitForPoolJob(ctx, pool.ID, cfg.JobID)
+			return client.WaitForPoolJob(ctx, pool.ID, cfg.JobID, retried)
+		}
+		if retried {
+			retry = &jobRetryScheduler{Client: client}
+			scheduler = retry
+		}
+	}
+	if pool.State == "consumed" && retry != nil && pool.MutedTests != nil {
+		// Start the runner only when this job has failures to rerun.
+		response, ok, err := retry.acquireRetry(ctx, pool.ID)
+		if err != nil {
+			return err
+		}
+		if ok && response.Lease != nil {
+			retry.granted = &response
+			pool.State = response.Pool.State
 		}
 	}
 	if pool.State == "consumed" {
@@ -120,7 +142,120 @@ func poolWork(ctx context.Context, cfg *config.Config, files string, retries int
 		return fmt.Errorf("test pool %s is missing its muted tests snapshot", pool.ID)
 	}
 	debug.Printf("Pool ready (state=%s); starting runner", pool.State)
-	return runPool(ctx, client, pool, retries, cfg.JobRetryCount, leaseLog, run, checkJob)
+	if retry != nil {
+		defer retry.releaseGranted(pool.ID)
+	}
+	return runPool(ctx, scheduler, pool, retries, cfg.JobRetryCount, leaseLog, run, checkJob)
+}
+
+// jobRetryScheduler leases for a retried Buildkite job. While the pool's
+// original run is active it leases normally. After that it leases new attempts
+// on the failed entries the job's retry ancestors contributed to, until none
+// are left. Retry attempts heartbeat, complete and release like any other, so
+// their results update the pool's original entries.
+type jobRetryScheduler struct {
+	*api.Client
+	mu sync.Mutex
+	// granted is a retry lease acquired before the runner started.
+	granted *api.LeaseResponse
+	// originalRun is set while the original run was last found active.
+	originalRun bool
+	// unavailable is set when the server or pool can't lease job retries.
+	unavailable bool
+	// done is set once a retry request leased nothing. The job has then been
+	// given every entry it can retry, so asking again would lease nothing.
+	done bool
+}
+
+func (r *jobRetryScheduler) AcquireLease(ctx context.Context, poolID string) (api.LeaseResponse, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.granted != nil {
+		response := *r.granted
+		r.granted = nil
+		return response, nil
+	}
+	if response, ok, err := r.acquireRetryLocked(ctx, poolID); ok || err != nil {
+		return response, err
+	}
+	response, err := r.Client.AcquireLease(ctx, poolID)
+	if err != nil || response.Lease != nil || !r.originalRun {
+		return response, err
+	}
+	// Check again whether the original run is over before the next empty lease.
+	r.originalRun = false
+	if response.Pool.State != "consumed" {
+		return response, nil
+	}
+	if retryResponse, ok, err := r.acquireRetryLocked(ctx, poolID); ok || err != nil {
+		return retryResponse, err
+	}
+	return response, nil
+}
+
+// releaseGranted returns a retry lease acquired before the runner started, if
+// the runner never took it, so other jobs' outcome checks don't wait for it to
+// expire.
+func (r *jobRetryScheduler) releaseGranted(poolID string) {
+	r.mu.Lock()
+	granted := r.granted
+	r.granted = nil
+	r.mu.Unlock()
+	if granted == nil {
+		return
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), granted.Lease.ExpiresAt)
+	defer cancel()
+	if err := r.ReleaseLease(ctx, poolID, granted.Lease.ID); err != nil {
+		leaseLog.Printf("Failed to release unused retry lease %s: %v", granted.Lease.ID, err)
+	}
+}
+
+func (r *jobRetryScheduler) acquireRetry(ctx context.Context, poolID string) (api.LeaseResponse, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.acquireRetryLocked(ctx, poolID)
+}
+
+// acquireRetryLocked returns false when the job should lease normally instead.
+func (r *jobRetryScheduler) acquireRetryLocked(ctx context.Context, poolID string) (api.LeaseResponse, bool, error) {
+	if r.originalRun || r.unavailable {
+		return api.LeaseResponse{}, false, nil
+	}
+	var response api.LeaseResponse
+	if r.done {
+		response.Pool.ID, response.Pool.State = poolID, "consumed"
+		return response, true, nil
+	}
+	response, err := r.AcquireRetryLease(ctx, poolID)
+	var refused *api.LeaseHTTPError
+	switch {
+	case err == nil:
+		if response.Lease != nil {
+			// A granted retry lease means the pool is consuming, even when
+			// Rails' projected state still lags at consumed.
+			response.Pool.State = "consuming"
+		} else {
+			// Nothing is left for this job, even while other jobs' retries keep
+			// the pool consuming. The job's outcome check waits for those.
+			response.Pool.State = "consumed"
+			r.done = true
+		}
+		return response, true, nil
+	case !errors.As(err, &refused):
+		return response, false, err
+	case refused.Status == http.StatusConflict && refused.Code == api.LeaseErrorCodeOriginalRunActive:
+		r.originalRun = true
+		return response, false, nil
+	case refused.Status == http.StatusNotFound || refused.Code == api.LeaseErrorCodeRetryUnsupported || refused.Code == api.LeaseErrorCodeRetryWindowClosed:
+		// Older servers, pools that don't record failed entries' jobs, and
+		// pools past their retry window keep the previous retry behavior.
+		r.unavailable = true
+		debug.Printf("Job retry leases unavailable (%v); leasing normally", err)
+		return response, false, nil
+	default:
+		return response, false, err
+	}
 }
 
 // poolExecFallback runs this job's share of a static split when Test Scheduler

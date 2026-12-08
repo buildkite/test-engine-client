@@ -1,5 +1,12 @@
 # Changelog
 ## Unreleased
+
+## 3.8.0 - 2026-12-08
+- Raise the largest batch report a persistent runner can submit from 64 MiB to 128 MiB, and make it configurable with `--runner-max-result-mib`. A larger report now errors with its batch ID, size, and the limit, instead of a broken pipe.
+- Add an [opt-in Test Scheduler endpoint](./docs/pool-run.md#use-the-dedicated-test-scheduler-endpoint) without changing Test Engine URLs or authentication.
+- Rerun failed Test Scheduler tests in retried Buildkite jobs after the pool is consumed, recording the results on the original pool, so a passing retry turns the pool's result green. Requires Test Scheduler job retry support on the server; see [retries and results](./docs/pool-run.md#retries-and-results).
+
+## 3.7.0 - 2026-11-26
 - ⚠️ **BREAKING:** `bktec pool run` now requires a pool created once by `bktec pool plan`, instead of each worker creating the pool itself. Pass the pool to workers with `--pool-id` or `BUILDKITE_TEST_ENGINE_POOL_ID`, along with `BUILDKITE_TEST_ENGINE_POOL_FALLBACK`; see [Create the pool](./docs/pool-run.md#create-the-pool-with-bktec-pool-plan).
 - Add `apt install bktest` and `dnf install bktest` in the existing package registries. Existing `bktec` installs and upgrades continue to work.
 

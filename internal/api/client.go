@@ -25,6 +25,7 @@ type Client struct {
 	OrganizationSlug string
 	ServerBaseURL    string
 	UploadBaseURL    string
+	schedulerBaseURL string
 	httpClient       *http.Client
 }
 
@@ -38,6 +39,7 @@ type ClientConfig struct {
 	UploadBaseURL    string
 	OrganizationSlug string
 	ServerBaseURL    string
+	SchedulerBaseURL string
 }
 
 // authTransport is a middleware for the HTTP client.
@@ -82,6 +84,7 @@ func NewClient(cfg ClientConfig) *Client {
 		OrganizationSlug: cfg.OrganizationSlug,
 		ServerBaseURL:    cfg.ServerBaseURL,
 		UploadBaseURL:    cfg.UploadBaseURL,
+		schedulerBaseURL: cfg.SchedulerBaseURL,
 		httpClient:       httpClient,
 	}
 }

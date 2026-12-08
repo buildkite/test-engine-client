@@ -236,6 +236,38 @@ func TestResultFormatPassedThrough(t *testing.T) {
 	}
 }
 
+func TestOversizedResultErrorsBatch(t *testing.T) {
+	source := &testSource{batches: []Batch{{ID: "big"}}}
+	h, err := newHost(source, Options{MaxRequestBytes: 1 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+	client := socketClient(h.socket)
+	defer client.CloseIdleConnections()
+	session := handshake(t, client, "one")
+	request(t, client, "POST", "/v1/batches", session, `{}`, 200)
+	big := `{"status":"completed","report_format":"rspec-json","report":{"examples":[],"summary":{"example_count":0},"pad":"` + strings.Repeat("x", 2000) + `"}}`
+	// An oversized request without the session cannot stop the host.
+	request(t, client, "POST", "/v1/batches/big/results", "unknown", big, 413)
+	h.mu.Lock()
+	unresolved := len(source.unresolved)
+	h.mu.Unlock()
+	if unresolved != 0 {
+		t.Fatal("unauthenticated oversized request errored the batch")
+	}
+	request(t, client, "POST", "/v1/batches/big/results", session, big, 413)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if fmt.Sprint(source.unresolved) != "[big]" {
+		t.Fatalf("unresolved %v", source.unresolved)
+	}
+	want := fmt.Sprintf("batch big is %d bytes; the limit is 1024 bytes", len(big))
+	if !strings.Contains(source.reasons[0].Error(), want) {
+		t.Fatalf("reason %q, want %q", source.reasons[0], want)
+	}
+}
+
 func TestDeleteAndErroredResult(t *testing.T) {
 	source := &testSource{batches: []Batch{{ID: "load-error"}, {ID: "unfinished"}}}
 	h, err := newHost(source, Options{})

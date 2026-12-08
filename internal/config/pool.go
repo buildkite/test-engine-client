@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"math"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,9 +19,16 @@ func (c *Config) RequestSchedulerOIDCToken(ctx context.Context) (string, error) 
 	return c.requestOIDCToken(ctx, schedulerOIDCClaims)
 }
 
-// validatePoolAuth checks the Scheduler credentials shared by every pool
-// command. It reports false when an API token makes other checks pointless.
-func (c *Config) validatePoolAuth() bool {
+// validatePoolAPI checks the endpoint and credentials shared by pool commands.
+// It reports false when the endpoint or credentials cannot be used.
+func (c *Config) validatePoolAPI() bool {
+	if c.SchedulerBaseURL != "" {
+		u, err := url.Parse(c.SchedulerBaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(c.SchedulerBaseURL, "#") {
+			c.errs.appendFieldError("--scheduler-base-url / BUILDKITE_TEST_SCHEDULER_BASE_URL", "must be an absolute HTTP(S) URL without credentials, a query, or a fragment")
+			return false
+		}
+	}
 	// The Scheduler requires an OIDC token with job identity claims, not an
 	// ordinary API token that may be set in the environment. JWT shape
 	// distinguishes obvious API tokens; the Scheduler validates the supplied
@@ -39,7 +47,7 @@ func (c *Config) validatePoolAuth() bool {
 // ValidateForPoolPlan does not require static-plan identifiers, lane sizing or
 // execution output paths.
 func (c *Config) ValidateForPoolPlan() error {
-	if !c.validatePoolAuth() {
+	if !c.validatePoolAPI() {
 		return c.errs
 	}
 	c.validateDynamicParallelism()
@@ -107,7 +115,7 @@ func (c *Config) validatePoolWorker() error {
 	if c.PoolID == "" && !c.PoolFallback {
 		c.errs.appendFieldError("BUILDKITE_TEST_ENGINE_POOL_ID", "must be set; create the pool with bktec pool plan and pass its ID to pool run with --pool-id or BUILDKITE_TEST_ENGINE_POOL_ID")
 	}
-	c.validatePoolAuth()
+	c.validatePoolAPI()
 	if len(c.errs) > 0 {
 		return c.errs
 	}

@@ -23,11 +23,15 @@ func TestWaitForPoolJob(t *testing.T) {
 		want      bool
 		wantError string
 		wait      time.Duration
+		retried   bool
 	}{
 		{name: "unrelated failures", responses: []string{passed}},
 		{name: "participated", responses: []string{failed}, want: true},
 		{name: "not final until consumed", responses: []string{consuming, failed}, want: true, wait: time.Second},
 		{name: "retry elsewhere passed", responses: []string{consuming, passed}, wait: time.Second},
+		{name: "retried job waits for other retries", responses: []string{strings.Replace(failed, "consumed", "consuming", 1), passed}, retried: true, wait: time.Second},
+		{name: "retried job participated", responses: []string{consuming, failed}, retried: true, want: true, wait: time.Second},
+		{name: "retried job waits for a retry round", responses: []string{consuming}, retried: true, wantError: "context deadline exceeded", wait: 30 * time.Minute},
 		{name: "never consumed", responses: []string{consuming}, wantError: "context deadline exceeded", wait: 30 * time.Second},
 		{name: "missing participation", responses: []string{`{"pool":{"id":"p","state":"consumed"},"job":{"id":"j"}}`}, wantError: "invalid test pool job response"},
 		{name: "wrong job", responses: []string{strings.Replace(passed, `"j"`, `"other"`, 1)}, wantError: "invalid test pool job response"},
@@ -50,7 +54,7 @@ func TestWaitForPoolJob(t *testing.T) {
 					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
 				})
 				start := time.Now()
-				failed, err := client.WaitForPoolJob(context.Background(), "p", "j")
+				failed, err := client.WaitForPoolJob(context.Background(), "p", "j", tc.retried)
 				if tc.wantError != "" {
 					require.ErrorContains(t, err, tc.wantError)
 				} else {

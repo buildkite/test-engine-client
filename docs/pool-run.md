@@ -62,6 +62,18 @@ By default, `pool plan` uses `BUILDKITE_STEP_ID` as the pool key, so running it
 again in the same step, such as after a retry, reuses the same pool. Set
 `--pool-key` when one step plans several pools.
 
+### Use the dedicated Test Scheduler endpoint
+
+To opt in, set `BUILDKITE_TEST_SCHEDULER_BASE_URL=https://test-scheduler.api.buildkite.com`
+for both `pool plan` and the worker steps, or pass
+`--scheduler-base-url https://test-scheduler.api.buildkite.com` to each command.
+If your network restricts outbound HTTPS, allow this hostname in addition to
+the existing Test Engine hosts. Analytics and uploads use their existing URLs,
+and the OIDC audience remains the existing suite URL.
+
+To roll back, remove the setting from both steps. With no override, Scheduler
+requests use the Buildkite API base URL as before.
+
 ## Run tests in one persistent runner
 
 A persistent runner comes from your test runner's Buildkite test collector.
@@ -198,6 +210,7 @@ to finish before they lease.
 | `--local-retry-count` | `0` | Retry failed, unmuted tests locally before reporting the Scheduler attempt. |
 | `--runner-startup-timeout` | `1m` | Persistent runner only: wait for the runner to become ready. |
 | `--runner-batch-timeout` | `10m` | Persistent runner only: allow a batch to run and submit its report. |
+| `--runner-max-result-mib` | `128` | Persistent runner only: the largest batch report the runner may submit, in MiB. A larger report errors the run with its batch ID and size. bktest holds about three to four times the report's size in memory while reading it. Also `BUILDKITE_TEST_ENGINE_RUNNER_MAX_RESULT_MIB`. |
 | `--runner-shutdown-timeout` | `1m30s` | Persistent runner only: allow the runner to exit and flush the test collector. |
 
 Without a persistent runner, `pool run` also accepts the test runner and upload
@@ -260,11 +273,21 @@ once the pool is consumed. This requires the server's job failure API and
 `BUILDKITE_JOB_ID` (or `--job-id`).
 
 Retrying a Buildkite job while its pool is still running joins normal leasing.
-Once the pool is consumed, a retried job does not start a runner or rerun tests.
-It checks its own failure participation, not the pool's attempt totals: jobs
-that contributed to a terminal failure exit with status 1, and jobs with no
-terminal failures exit successfully without running tests. Rebuild to rerun
-failed tests after the pool finishes.
+Once the pool is consumed, a retried job reruns the failed tests that the jobs
+it retries contributed to, as new attempts on the same pool. A passing rerun
+turns the failed entry into a passed one, so the pool's result turns green.
+The retried job then waits until the pool is consumed again, because another
+job's retry may still recover an entry, and checks its own failure
+participation: it exits with status 1 while it or a job it retries still
+contributes to a failed entry. A retried job with nothing to rerun doesn't
+start a runner. Rerunning failures requires Test Scheduler job retry support
+on the server, and is available until 30 minutes before the pool expires or
+the end of its retry window, whichever is earlier.
+
+When the server or pool doesn't support job retries, or the retry window has
+closed, a retried job doesn't rerun tests after the pool is consumed. It checks
+its own failure participation instead, not the pool's attempt totals. Rebuild
+to rerun failed tests in that case.
 
 In-job retries with `--local-retry-count` and Scheduler retries with
 `--pool-retry-count` are unchanged.

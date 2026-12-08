@@ -459,6 +459,11 @@ func timerC(t *time.Timer) <-chan time.Time {
 // there is no timer. Either way, if the lease finishes first, executeLease
 // prefetches alongside completing it.
 func (p *leasePrefetch) schedule(s *poolSource, lease *poolLease, started time.Time) {
+	if lease.Retry {
+		// A retry lease prefetched behind this one could be released unrun if
+		// this one overruns, so wait for its final result instead.
+		return
+	}
 	estimate := leaseEstimate(lease.Attempts)
 	if estimate <= 0 {
 		return
@@ -693,6 +698,12 @@ func (s *poolSource) executeLease(ctx context.Context, client poolScheduler, poo
 			case r := <-prefetch.acquiring:
 				prefetch.receive(s, r)
 			case <-timerC(prefetch.idle):
+				if prefetch.next.Retry {
+					// Released retry attempts can't be leased by this job again,
+					// and no other worker can run them, so keep this one.
+					prefetch.idle = nil
+					break
+				}
 				// A release can retry for up to 90s; keep processing the current
 				// lease's results meanwhile so it is accounted before it expires.
 				idle := prefetch.next

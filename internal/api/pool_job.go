@@ -11,8 +11,16 @@ import (
 
 // WaitForPoolJob returns whether this job contributed to a terminal entry
 // failure. A false result is final only once the pool is consumed.
-func (c *Client) WaitForPoolJob(ctx context.Context, poolID, jobID string) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+//
+// A retried job waits for consumed in every case: while any job retry is
+// running, it may still recover an entry and clear this job's failure. Its
+// wait covers the 30 minutes the Scheduler leaves a retry round to finish.
+func (c *Client) WaitForPoolJob(ctx context.Context, poolID, jobID string, retried bool) (bool, error) {
+	timeout := 30 * time.Second
+	if retried {
+		timeout = 30 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	delay := time.Second
 	for {
@@ -42,7 +50,7 @@ func (c *Client) WaitForPoolJob(ctx context.Context, poolID, jobID string) (bool
 		case "consumed":
 			return *result.Job.Failed, nil
 		case "planning", "populating", "consuming":
-			if *result.Job.Failed {
+			if *result.Job.Failed && !retried {
 				return true, nil
 			}
 		default:
