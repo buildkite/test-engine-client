@@ -142,7 +142,8 @@ func PoolPlan(ctx context.Context, cfg *config.Config, testFileList string, outp
 	}
 	printPlanningBanner(os.Stderr)
 	client := api.NewClient(api.ClientConfig{
-		ServerBaseURL: cfg.ServerBaseURL, OrganizationSlug: cfg.OrganizationSlug, AccessToken: cfg.AccessToken,
+		ServerBaseURL: cfg.ServerBaseURL, SchedulerBaseURL: cfg.SchedulerBaseURL,
+		OrganizationSlug: cfg.OrganizationSlug, AccessToken: cfg.AccessToken,
 	})
 	// Dynamic sizing needs the planned pool's recommended parallelism.
 	pool, err := ResolvePool(ctx, cfg, testFileList, client, cfg.MaxParallelism > 0)

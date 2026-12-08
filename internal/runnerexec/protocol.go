@@ -94,11 +94,14 @@ type TerminationSource interface {
 }
 
 // Options durations are Go durations; wire durations are integer milliseconds.
-// Zero selects provisional defaults; negative durations are invalid.
+// Zero selects provisional defaults; negative values are invalid.
+// MaxRequestBytes caps each runner request, most notably a batch's result,
+// which the host buffers whole.
 type Options struct {
 	StartupTimeout  time.Duration
 	BatchTimeout    time.Duration
 	ShutdownTimeout time.Duration
+	MaxRequestBytes int64
 }
 
 func validReason(reason string) bool {

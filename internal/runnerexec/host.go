@@ -47,8 +47,11 @@ func newHost(source Source, opts Options) (*host, error) {
 	if source == nil {
 		return nil, errors.New("persistent runner requires a source")
 	}
-	if opts.StartupTimeout < 0 || opts.BatchTimeout < 0 || opts.ShutdownTimeout < 0 {
-		return nil, errors.New("negative runner timeout")
+	if opts.StartupTimeout < 0 || opts.BatchTimeout < 0 || opts.ShutdownTimeout < 0 || opts.MaxRequestBytes < 0 {
+		return nil, errors.New("negative runner option")
+	}
+	if opts.MaxRequestBytes == 0 {
+		opts.MaxRequestBytes = 128 << 20
 	}
 	if opts.StartupTimeout == 0 {
 		opts.StartupTimeout = time.Minute
@@ -149,7 +152,15 @@ func (b *responseBuffer) Header() http.Header    { return b.header }
 func (b *responseBuffer) WriteHeader(status int) { b.status = status }
 
 func (h *host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<20))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, h.opts.MaxRequestBytes))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		h.mu.Lock()
+		h.oversized(r)
+		h.mu.Unlock()
+		reject(w, 413, "body too large")
+		return
+	}
 	if err != nil {
 		reject(w, 400, "invalid body")
 		return
@@ -163,6 +174,22 @@ func (h *host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(response.status)
 	_, _ = w.Write(response.Bytes())
+}
+
+// oversized errors the outstanding batch when the current session's result for
+// it exceeds the limit, because resending the same result fails again. Other
+// oversized requests are only rejected, so they cannot stop the host.
+func (h *host) oversized(r *http.Request) {
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if r.Method != "POST" || len(parts) != 4 || parts[0] != "v1" || parts[1] != "batches" || parts[3] != "results" ||
+		h.session == "" || r.Header.Get("X-Bktec-Session") != h.session || h.outstanding == nil || h.outstanding.ID != parts[2] {
+		return
+	}
+	size := "larger than the limit"
+	if r.ContentLength > 0 {
+		size = fmt.Sprintf("%d bytes", r.ContentLength)
+	}
+	h.fail(fmt.Errorf("persistent runner result for batch %s is %s; the limit is %d bytes (%d MiB); raise it with --runner-max-result-mib or BUILDKITE_TEST_ENGINE_RUNNER_MAX_RESULT_MIB", parts[2], size, h.opts.MaxRequestBytes, h.opts.MaxRequestBytes>>20))
 }
 
 func (h *host) handle(w http.ResponseWriter, r *http.Request, body []byte) {

@@ -99,6 +99,8 @@ type Config struct {
 	// RetryForMutedTest indicates whether a failed muted test should be retried.
 	// This is default to true because we want more signal for our flaky detection system.
 	RetryForMutedTest bool `json:"-"`
+	// SchedulerBaseURL overrides the base URL of pool, job, and lease requests only.
+	SchedulerBaseURL string `json:"-"`
 	// SelectionParams are additional key/value parameters for the strategy.
 	SelectionParams map[string]string `json:"-"`
 	// SelectionStrategy is the selection strategy sent to the test plan API.

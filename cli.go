@@ -785,6 +785,11 @@ var poolFallbackFlag = &cli.BoolFlag{
 	Sources: cli.EnvVars("BUILDKITE_TEST_ENGINE_POOL_FALLBACK"), Destination: &cfg.PoolFallback,
 }
 
+var schedulerBaseURLFlag = &cli.StringFlag{
+	Name: "scheduler-base-url", Usage: "Base URL for Test Scheduler requests (defaults to the Buildkite API base URL)",
+	Sources: cli.EnvVars("BUILDKITE_TEST_SCHEDULER_BASE_URL"), Destination: &cfg.SchedulerBaseURL,
+}
+
 func poolPlanCommandFlags() []cli.Flag {
 	flags := []cli.Flag{
 		filesFlag, tagFiltersFlag, accessTokenFlag, maxParallelismFlag, targetTimeFlag, poolLeaseCostFlag, poolLeaseDurationFlag, poolLeaseMaxAttemptsFlag, poolRetryCountFlag,
@@ -801,7 +806,7 @@ func poolPlanCommandFlags() []cli.Flag {
 	flags = append(flags, buildEnvironmentFlags...)
 	// Only used to split tests locally when Test Scheduler is unavailable.
 	flags = append(flags, parallelismFlag)
-	flags = append(flags, suiteSlugFlag, baseURLFlag, oidcFlag, oidcLifetimeFlag)
+	flags = append(flags, suiteSlugFlag, baseURLFlag, schedulerBaseURLFlag, oidcFlag, oidcLifetimeFlag)
 	flags = append(flags, runnerEnvironmentFlags...)
 	flags = append(flags, selectionFlags()...)
 	return freshFlags(flags)
@@ -820,7 +825,7 @@ func poolWorkerCommandFlags() []cli.Flag {
 	flags = append(flags, buildEnvironmentFlags...)
 	// Only used to split tests locally when Test Scheduler is unavailable.
 	flags = append(flags, parallelismFlag)
-	flags = append(flags, suiteSlugFlag, baseURLFlag, oidcFlag, oidcLifetimeFlag)
+	flags = append(flags, suiteSlugFlag, baseURLFlag, schedulerBaseURLFlag, oidcFlag, oidcLifetimeFlag)
 	flags = append(flags, runnerEnvironmentFlags...)
 	return freshFlags(flags)
 }
@@ -832,6 +837,7 @@ func poolExecCommandFlags() []cli.Flag {
 		&cli.DurationFlag{Name: "runner-startup-timeout", Value: time.Minute, Usage: "Persistent runner handshake timeout (Go duration, e.g. 1m)"},
 		&cli.DurationFlag{Name: "runner-batch-timeout", Value: 10 * time.Minute, Usage: "Persistent runner batch timeout including report submission"},
 		&cli.DurationFlag{Name: "runner-shutdown-timeout", Value: 90 * time.Second, Usage: "Runner exit and collector flush grace period"},
+		&cli.IntFlag{Name: "runner-max-result-mib", Value: 128, Usage: "Largest batch result in MiB the persistent runner may submit; bktest holds it in memory while parsing it", Sources: cli.EnvVars("BUILDKITE_TEST_ENGINE_RUNNER_MAX_RESULT_MIB")},
 	)
 }
 

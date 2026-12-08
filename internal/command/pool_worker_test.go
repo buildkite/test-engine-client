@@ -1040,6 +1040,53 @@ func TestPoolWorkerReleasesUnusedPrefetchedLease(t *testing.T) {
 	}
 }
 
+// Released retry attempts can't be leased by the same job again, so an
+// overrunning lease must not release a retry lease that hasn't run.
+func TestPoolWorkerKeepsRetryLeasesBehindAnOverrunningLease(t *testing.T) {
+	for _, mode := range []string{"retry current", "original current"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				s := newPoolSource(cancel)
+				one, two := costLease("one", time.Minute), costLease("two", time.Minute)
+				one.Retry, two.Retry = mode == "retry current", true
+				f := &fakePoolScheduler{
+					acquire:  leaseSequence(one, two),
+					complete: func(context.Context, []api.AttemptResult) error { return nil },
+					release:  func() error { return nil },
+				}
+				done := make(chan struct{})
+				go func() { defer close(done); s.work(ctx, f, api.Pool{ID: "pool"}, 0) }()
+				time.Sleep(time.Second)
+				first := dispatchOffered(t, s, "one")
+				// Run well past the prefetch time and the idle limit.
+				time.Sleep(2 * time.Minute)
+				synctest.Wait()
+				wantAcquires := []string{"acquire one", "acquire two"}
+				if mode == "retry current" {
+					// A retry lease doesn't prefetch before its final result.
+					wantAcquires = wantAcquires[:1]
+				}
+				if got := acquires(f); !slices.Equal(got, wantAcquires) {
+					t.Fatalf("acquires=%v, want %v", got, wantAcquires)
+				}
+				passBatch(s, first)
+				passBatch(s, dispatchOffered(t, s, "two"))
+				time.Sleep(time.Second)
+				<-done
+				got := f.recorded()
+				if slices.Contains(got, "release two") || !slices.Contains(got, "complete one") || !slices.Contains(got, "complete two") {
+					t.Fatalf("calls=%v", got)
+				}
+				if err := s.outcome(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
 func TestPoolWorkerDropsPrefetchedLeaseLostBeforeDispatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())

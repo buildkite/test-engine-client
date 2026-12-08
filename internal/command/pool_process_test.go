@@ -16,7 +16,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -288,6 +290,9 @@ func TestPoolRetriedJobConsumedPool(t *testing.T) {
 		jobStatus    int
 		retryCount   int
 		participated bool
+		retryStatus  int
+		retryCode    string
+		wantInternal bool
 	}{
 		{name: "no job ID no failures", retryCount: 1, results: `{"passed":3,"failed":0,"errored":0}`},
 		{name: "no job ID failed attempts", retryCount: 1, results: `{"passed":3,"failed":2,"errored":0}`, wantErr: "already finished with 2 failed and 0 errored attempts"},
@@ -296,7 +301,10 @@ func TestPoolRetriedJobConsumedPool(t *testing.T) {
 		{name: "non-retried participant", jobID: "job", jobStatus: 200, participated: true, wantErr: "participated in a terminal"},
 		{name: "participated", retryCount: 1, jobID: "job", jobStatus: 200, participated: true, wantErr: "participated in a terminal"},
 		{name: "retry of retry", retryCount: 2, jobID: "job", jobStatus: 200, participated: true, wantErr: "participated in a terminal"},
-		{name: "job API unavailable", retryCount: 1, jobID: "job", jobStatus: 404, results: `{"passed":3,"failed":2,"errored":0}`, wantErr: "already finished with 2 failed and 0 errored attempts"},
+		{name: "job API unavailable", retryCount: 1, jobID: "job", jobStatus: 404, retryStatus: 404, results: `{"passed":3,"failed":2,"errored":0}`, wantErr: "already finished with 2 failed and 0 errored attempts"},
+		{name: "pool keeps no retry record", retryCount: 1, jobID: "job", jobStatus: 200, retryStatus: 409, retryCode: "RETRY_UNSUPPORTED", participated: true, wantErr: "participated in a terminal"},
+		{name: "retry window closed", retryCount: 1, jobID: "job", jobStatus: 200, retryStatus: 409, retryCode: "RETRY_WINDOW_CLOSED"},
+		{name: "unexpected retry refusal", retryCount: 1, jobID: "job", jobStatus: 200, retryStatus: 409, retryCode: "LEASE_INVALID", wantErr: "Scheduler returned HTTP 409", wantInternal: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -311,6 +319,17 @@ func TestPoolRetriedJobConsumedPool(t *testing.T) {
 				case r.Method == http.MethodGet && r.URL.Path == "/v2/organizations/org/test-scheduler/pools/existing/jobs/job":
 					w.WriteHeader(tc.jobStatus)
 					fmt.Fprintf(w, `{"pool":{"id":"existing","state":"consumed"},"job":{"id":"job","participated_in_terminal_failure":%t}}`, tc.participated)
+				case r.Method == http.MethodPost && r.URL.Path == "/v2/organizations/org/test-scheduler/pools/existing/leases/retry":
+					if tc.jobID == "" || tc.retryCount == 0 {
+						t.Error("only retried jobs with a job ID ask for retry leases")
+					}
+					if tc.retryStatus != 0 {
+						w.WriteHeader(tc.retryStatus)
+						fmt.Fprintf(w, `{"message":"refused","code":%q}`, tc.retryCode)
+						return
+					}
+					// Nothing of this job's chain is left to rerun.
+					_, _ = io.WriteString(w, `{"lease":null,"pool":{"id":"existing","state":"consumed"}}`)
 				default:
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 					http.Error(w, "unexpected request", http.StatusBadRequest)
@@ -338,6 +357,12 @@ func TestPoolRetriedJobConsumedPool(t *testing.T) {
 						return
 					}
 					var exit cli.ExitCoder
+					if tc.wantInternal {
+						if err == nil || errors.As(err, &exit) || !strings.Contains(err.Error(), tc.wantErr) {
+							t.Fatalf("err=%v, want internal error containing %q", err, tc.wantErr)
+						}
+						return
+					}
 					if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(err.Error(), tc.wantErr) {
 						t.Fatalf("err=%v, want exit 1 containing %q", err, tc.wantErr)
 					}
@@ -347,7 +372,225 @@ func TestPoolRetriedJobConsumedPool(t *testing.T) {
 	}
 }
 
-func TestPoolExecSuppliedConsumingIDReusesSnapshot(t *testing.T) {
+// A retried job reruns its chain's failures as new attempts on the original
+// pool and completes them like any lease. Its outcome waits until the pool is
+// consumed again, since another job's retry may still recover an entry.
+func TestPoolExecRetriedJobRecordsRetryAttempts(t *testing.T) {
+	consuming := `{"pool":{"id":"existing","state":"consuming"},"job":{"id":"job","participated_in_terminal_failure":true}}`
+	for _, tc := range []struct {
+		name      string
+		poolState string
+		mode      string
+		jobChecks []string
+		wantCode  int
+		want      []string
+	}{
+		{
+			name: "retry passes while another retry is open", poolState: "consumed", mode: "pass",
+			jobChecks: []string{consuming, `{"pool":{"id":"existing","state":"consumed"},"job":{"id":"job","participated_in_terminal_failure":false}}`},
+			want:      []string{"retry lease 1", "complete 1 passed", "retry none", "job consuming", "job consumed"},
+		},
+		{
+			name: "retry fails", poolState: "consumed", mode: "failure",
+			jobChecks: []string{`{"pool":{"id":"existing","state":"consumed"},"job":{"id":"job","participated_in_terminal_failure":true}}`},
+			wantCode:  1,
+			want:      []string{"retry lease 1", "complete 1 failed", "retry none", "job consumed"},
+		},
+		{
+			name: "original run still active", poolState: "consuming", mode: "pass",
+			jobChecks: []string{`{"pool":{"id":"existing","state":"consumed"},"job":{"id":"job","participated_in_terminal_failure":false}}`},
+			want:      []string{"retry original run active", "lease 1", "complete 1 passed", "lease none", "retry lease 2", "complete 2 passed", "retry none", "job consumed"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var requests []string
+			leases := 0
+			originalRunOver := tc.poolState == "consumed"
+			record := func(r string) { mu.Lock(); requests = append(requests, r); mu.Unlock() }
+			lease := func(w http.ResponseWriter, r *http.Request, kind string) {
+				var body map[string]int
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["lease_ttl_seconds"] != 600 || len(body) != 1 {
+					t.Errorf("lease body=%v err=%v", body, err)
+				}
+				key := r.Header.Get("Idempotency-Key")
+				if key == "" {
+					t.Error("lease request without an idempotency key")
+				}
+				leases++
+				record(fmt.Sprintf("%s %d", kind, leases))
+				// Rails' projected pool state can lag behind a granted retry lease.
+				state := "consuming"
+				if kind == "retry lease" {
+					state = "consumed"
+				}
+				fmt.Fprintf(w, `{"lease":{"id":%q,"expires_at":%q,"attempts":[{"id":"attempt-%d","selector_type":"test_plan_test_case_v1","selector":{"format":"file","path":"a"}}]},"pool":{"id":"existing","state":%q}}`, key, time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano), leases, state)
+			}
+			granted, jobChecks := 0, 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				base := "/v2/organizations/org/test-scheduler/pools/existing"
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == base:
+					fmt.Fprintf(w, `{"id":"existing","state":%q,"muted_tests":[]}`, tc.poolState)
+				case r.Method == http.MethodPost && r.URL.Path == base+"/leases/retry":
+					switch {
+					case !originalRunOver:
+						record("retry original run active")
+						w.WriteHeader(http.StatusConflict)
+						fmt.Fprint(w, `{"message":"lease work from POST leases instead","code":"ORIGINAL_RUN_ACTIVE"}`)
+					case granted == 0:
+						granted++
+						lease(w, r, "retry lease")
+					default:
+						record("retry none")
+						fmt.Fprint(w, `{"lease":null,"pool":{"id":"existing","state":"consuming"}}`)
+					}
+				case r.Method == http.MethodPost && r.URL.Path == base+"/leases":
+					if originalRunOver {
+						t.Error("ordinary lease after the original run")
+					}
+					if leases == 0 {
+						lease(w, r, "lease")
+						return
+					}
+					originalRunOver = true
+					record("lease none")
+					fmt.Fprint(w, `{"lease":null,"pool":{"id":"existing","state":"consumed"}}`)
+				case r.Method == http.MethodPost && r.URL.Path == base+"/leases/heartbeat":
+					fmt.Fprintf(w, `{"leases":[{"lease_id":"x","expires_at":%q}]}`, time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano))
+				case r.Method == http.MethodPost && r.URL.Path == base+"/leases/complete":
+					var body struct {
+						Leases []struct {
+							Attempts []api.AttemptResult `json:"attempts"`
+						} `json:"leases"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Leases) != 1 || len(body.Leases[0].Attempts) != 1 {
+						t.Errorf("completion=%+v err=%v", body, err)
+						return
+					}
+					attempt := body.Leases[0].Attempts[0]
+					record(fmt.Sprintf("complete %s %s", strings.TrimPrefix(attempt.AttemptID, "attempt-"), attempt.Result))
+					fmt.Fprint(w, `{"leases":[]}`)
+				case r.Method == http.MethodGet && r.URL.Path == base+"/jobs/job":
+					response := tc.jobChecks[min(jobChecks, len(tc.jobChecks)-1)]
+					jobChecks++
+					if strings.Contains(response, `"consuming"`) {
+						record("job consuming")
+					} else {
+						record("job consumed")
+					}
+					fmt.Fprint(w, response)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					http.Error(w, "unexpected request", http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("BKTEC_POOL_TEST_CHILD", tc.mode)
+			t.Setenv("BKTEC_POOL_TEST_FLUSH", filepath.Join(t.TempDir(), "flushed"))
+			cfg := config.New()
+			cfg.PoolID, cfg.OrganizationSlug, cfg.SuiteSlug = "existing", "org", "suite"
+			cfg.JobID, cfg.JobRetryCount = "job", 1
+			cfg.ServerBaseURL, cfg.AccessToken, cfg.OIDC = server.URL, "header.payload.signature", false
+			err := PoolExec(context.Background(), &cfg, "", []string{os.Args[0], "-test.run=^TestPoolPersistentChild$"}, 0, runnerexec.Options{StartupTimeout: 2 * time.Second, ShutdownTimeout: 2 * time.Second})
+			var coded cli.ExitCoder
+			if tc.wantCode == 0 && err != nil {
+				t.Fatalf("err=%v", err)
+			}
+			if tc.wantCode != 0 && (!errors.As(err, &coded) || coded.ExitCode() != tc.wantCode || !strings.Contains(err.Error(), "participated in a terminal")) {
+				t.Fatalf("err=%v, want exit %d", err, tc.wantCode)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			// A prefetch can ask for the next retry lease before completing the
+			// current one, so only the final empty retry lease may move, and only
+			// before the job check.
+			withoutNone := func(rs []string) []string {
+				return slices.DeleteFunc(slices.Clone(rs), func(r string) bool { return r == "retry none" })
+			}
+			firstCheck := slices.IndexFunc(requests, func(r string) bool { return strings.HasPrefix(r, "job ") })
+			if !slices.Equal(withoutNone(requests), withoutNone(tc.want)) || len(requests) != len(tc.want) || slices.Index(requests, "retry none") > firstCheck {
+				t.Errorf("requests=%q\nwant      %q", requests, tc.want)
+			}
+		})
+	}
+}
+
+// A retry lease acquired before the runner starts goes back to the pool when
+// the runner never takes it, instead of holding the pool until it expires.
+func TestPoolExecReleasesRetryLeaseWhenRunnerNeverStarts(t *testing.T) {
+	var leased, released []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base := "/v2/organizations/org/test-scheduler/pools/existing"
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == base:
+			fmt.Fprint(w, `{"id":"existing","state":"consumed","muted_tests":[]}`)
+		case r.Method == http.MethodPost && r.URL.Path == base+"/leases/retry":
+			leased = append(leased, r.Header.Get("Idempotency-Key"))
+			fmt.Fprintf(w, `{"lease":{"id":%q,"expires_at":%q,"attempts":[{"id":"attempt","selector_type":"test_plan_test_case_v1","selector":{"format":"file","path":"a"}}]},"pool":{"id":"existing","state":"consuming"}}`, leased[0], time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano))
+		case r.Method == http.MethodPost && r.URL.Path == base+"/leases/release":
+			var body struct {
+				Leases []struct {
+					ID string `json:"id"`
+				} `json:"leases"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Leases) != 1 {
+				t.Errorf("release=%+v err=%v", body, err)
+				return
+			}
+			released = append(released, body.Leases[0].ID)
+			fmt.Fprint(w, `{}`)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			http.Error(w, "unexpected request", http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	cfg := config.New()
+	cfg.PoolID, cfg.OrganizationSlug, cfg.SuiteSlug = "existing", "org", "suite"
+	cfg.JobID, cfg.JobRetryCount = "job", 1
+	cfg.ServerBaseURL, cfg.AccessToken, cfg.OIDC = server.URL, "header.payload.signature", false
+	err := PoolExec(context.Background(), &cfg, "", []string{"sleep", "60"}, 0, runnerexec.Options{StartupTimeout: 200 * time.Millisecond, ShutdownTimeout: time.Second})
+	if err == nil || !strings.Contains(err.Error(), "runner startup timeout") {
+		t.Fatalf("err=%v, want runner startup timeout", err)
+	}
+	if len(leased) != 1 || !slices.Equal(released, leased) {
+		t.Fatalf("released=%q, want the unused retry lease", released)
+	}
+}
+
+// The empty lease that ends a retried job's original run is followed at once by
+// a retry lease, so the worker doesn't stop before rerunning its failures.
+func TestJobRetrySchedulerLeasesRetriesWhenOriginalRunEnds(t *testing.T) {
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, strings.TrimPrefix(r.URL.Path, "/v2/organizations/org/test-scheduler/pools/p"))
+		switch requests[len(requests)-1] {
+		case "/leases/retry":
+			if len(requests) == 1 {
+				w.WriteHeader(http.StatusConflict)
+				fmt.Fprint(w, `{"code":"ORIGINAL_RUN_ACTIVE"}`)
+				return
+			}
+			fmt.Fprintf(w, `{"lease":{"id":%q,"expires_at":%q,"attempts":[]},"pool":{"id":"p","state":"consuming"}}`, r.Header.Get("Idempotency-Key"), time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano))
+		case "/leases":
+			fmt.Fprint(w, `{"lease":null,"pool":{"id":"p","state":"consumed"}}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	scheduler := &jobRetryScheduler{Client: api.NewClient(api.ClientConfig{ServerBaseURL: server.URL, OrganizationSlug: "org"})}
+	response, err := scheduler.AcquireLease(context.Background(), "p")
+	if err != nil || response.Lease == nil || response.Pool.State != "consuming" {
+		t.Fatalf("response=%+v err=%v, want a retry lease", response, err)
+	}
+	if want := []string{"/leases/retry", "/leases", "/leases/retry"}; !slices.Equal(requests, want) {
+		t.Fatalf("requests=%q, want %q", requests, want)
+	}
+}
+
+func TestPoolExecUsesDedicatedSchedulerAndReusesSnapshot(t *testing.T) {
 	gets := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -356,6 +599,9 @@ func TestPoolExecSuppliedConsumingIDReusesSnapshot(t *testing.T) {
 			_, _ = io.WriteString(w, `{"id":"existing","state":"consuming","parallelism":4,"muted_tests":[]}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/v2/organizations/org/test-scheduler/pools/existing/leases":
 			_, _ = io.WriteString(w, `{"lease":null,"pool":{"id":"existing","state":"consumed"}}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/organizations/org/test-scheduler/pools/existing/leases/retry":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"message":"lease work from POST leases instead","code":"ORIGINAL_RUN_ACTIVE"}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/v2/organizations/org/test-scheduler/pools/existing/jobs/job" && r.URL.RawQuery == "":
 			_, _ = io.WriteString(w, `{"pool":{"id":"existing","state":"consumed"},"job":{"id":"job","participated_in_terminal_failure":false}}`)
 		default:
@@ -364,13 +610,19 @@ func TestPoolExecSuppliedConsumingIDReusesSnapshot(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+	sharedAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("Scheduler request went to the shared API: %s %s", r.Method, r.URL.Path)
+		http.Error(w, "unexpected request", http.StatusBadRequest)
+	}))
+	defer sharedAPI.Close()
 	flush := filepath.Join(t.TempDir(), "flushed")
 	t.Setenv("BKTEC_POOL_TEST_CHILD", "empty")
 	t.Setenv("BKTEC_POOL_TEST_FLUSH", flush)
 	cfg := config.New()
 	cfg.PoolID, cfg.OrganizationSlug, cfg.SuiteSlug = "existing", "org", "suite"
 	cfg.JobID, cfg.JobRetryCount = "job", 1 // An active pool is joined, not rerun locally.
-	cfg.ServerBaseURL, cfg.AccessToken, cfg.OIDC = server.URL, "header.payload.signature", false
+	cfg.ServerBaseURL, cfg.SchedulerBaseURL = sharedAPI.URL, server.URL
+	cfg.AccessToken, cfg.OIDC = "header.payload.signature", false
 	if err := PoolExec(context.Background(), &cfg, "", []string{os.Args[0], "-test.run=^TestPoolPersistentChild$"}, 0, runnerexec.Options{StartupTimeout: 2 * time.Second, ShutdownTimeout: 2 * time.Second}); err != nil {
 		t.Fatal(err)
 	}
@@ -700,6 +952,16 @@ func TestPoolExecExitStatusDistinguishesFailedAttemptsAndRunnerErrors(t *testing
 					acquisitions++
 					if acquisitions == 1 {
 						fmt.Fprintf(w, `{"lease":{"id":%q,"expires_at":%q,"attempts":[{"id":"attempt","selector_type":"test_plan_test_case_v1","selector":{"format":"file","path":"a"}}]},"pool":{"state":"consuming"}}`, r.Header.Get("Idempotency-Key"), time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano))
+					} else {
+						fmt.Fprint(w, `{"lease":null,"pool":{"state":"consumed"}}`)
+					}
+				case r.Method == http.MethodPost && r.URL.Path == base+"/leases/retry":
+					if tc.jobRetryCount == 0 {
+						t.Error("original jobs must not ask for retry leases")
+					}
+					if acquisitions == 0 {
+						w.WriteHeader(http.StatusConflict)
+						fmt.Fprint(w, `{"message":"lease work from POST leases instead","code":"ORIGINAL_RUN_ACTIVE"}`)
 					} else {
 						fmt.Fprint(w, `{"lease":null,"pool":{"state":"consumed"}}`)
 					}

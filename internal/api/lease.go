@@ -9,9 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"strconv"
-	"strings"
 	"time"
 	"uuid"
 
@@ -38,6 +36,9 @@ type Lease struct {
 	ID        string         `json:"id"`
 	ExpiresAt time.Time      `json:"expires_at"`
 	Attempts  []LeaseAttempt `json:"attempts"`
+	// Retry marks a job retry lease. Its attempts never return to the pool's
+	// queue, and the job can't lease their entries again once released.
+	Retry bool `json:"-"`
 }
 
 type LeaseResponse struct {
@@ -67,13 +68,36 @@ type LeaseHTTPError struct {
 
 func (e *LeaseHTTPError) Error() string { return fmt.Sprintf("Scheduler returned HTTP %d", e.Status) }
 
+// Job retry refusals. A retry lease is only for a pool whose original run is
+// over, that records which jobs failed its entries, within its retry window.
+const (
+	LeaseErrorCodeOriginalRunActive = "ORIGINAL_RUN_ACTIVE"
+	LeaseErrorCodeRetryUnsupported  = "RETRY_UNSUPPORTED"
+	LeaseErrorCodeRetryWindowClosed = "RETRY_WINDOW_CLOSED"
+)
+
 // Retries reuse one idempotency key, so the Scheduler replays a lease it
 // committed before the response was lost instead of leasing more attempts.
 // An empty response commits nothing, so every call starts with a new key.
 func (c *Client) AcquireLease(ctx context.Context, poolID string) (LeaseResponse, error) {
+	return c.acquireLease(ctx, poolID, "")
+}
+
+// AcquireRetryLease leases a retried job new attempts on failed entries that
+// its retried jobs contributed to. The Scheduler identifies the job and its
+// retry ancestors from the token. The attempts heartbeat, complete and release
+// like any other lease.
+func (c *Client) AcquireRetryLease(ctx context.Context, poolID string) (LeaseResponse, error) {
+	return c.acquireLease(ctx, poolID, "/retry")
+}
+
+func (c *Client) acquireLease(ctx context.Context, poolID, operation string) (LeaseResponse, error) {
 	var result LeaseResponse
 	key := uuid.NewV7().String()
-	err := c.leaseRequest(ctx, poolID, "", &key, map[string]int{"lease_ttl_seconds": 600}, &result, true)
+	err := c.leaseRequest(ctx, poolID, operation, &key, map[string]int{"lease_ttl_seconds": 600}, &result, true)
+	if result.Lease != nil {
+		result.Lease.Retry = operation == "/retry"
+	}
 	if err == nil && result.Lease != nil && result.Lease.ID != key {
 		// Without the key a retry may have leased attempts that nothing will run.
 		return result, fmt.Errorf("scheduler returned lease %s for idempotency key %s", result.Lease.ID, key)
@@ -139,7 +163,7 @@ func (c *Client) leaseRequest(ctx context.Context, poolID, operation string, ide
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	endpoint := strings.TrimRight(c.ServerBaseURL, "/") + "/v2/organizations/" + url.PathEscape(c.OrganizationSlug) + "/test-scheduler/pools/" + url.PathEscape(poolID) + "/leases" + operation
+	endpoint := c.poolURL(poolID) + "/leases" + operation
 	delay := 250 * time.Millisecond
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))

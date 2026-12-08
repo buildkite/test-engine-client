@@ -101,6 +101,10 @@ func poolExec(ctx context.Context, cmd *cli.Command) error {
 	if opts.StartupTimeout <= 0 || opts.BatchTimeout <= 0 || opts.ShutdownTimeout <= 0 {
 		return fmt.Errorf("runner timeouts must be positive")
 	}
+	if cmd.Int("runner-max-result-mib") <= 0 {
+		return fmt.Errorf("runner-max-result-mib must be positive")
+	}
+	opts.MaxRequestBytes = int64(cmd.Int("runner-max-result-mib")) << 20
 	debug.SetDebug(cmd.Root().Bool("debug"))
 	debug.SetOutput(os.Stderr)
 	if err := cfg.ValidateForPoolExec(); err != nil {
