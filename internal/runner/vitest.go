@@ -139,9 +139,9 @@ func (v Vitest) Run(result *RunResult, testCases []plan.TestCase, retry bool) er
 				status = TestStatusUnknown
 			}
 
-			workDir, err := os.Getwd()
+			workDir, err := realWorkDir()
 			if err != nil {
-				return fmt.Errorf("failed to get current working directory: %v", err)
+				return err
 			}
 			testPath, err := filepath.Rel(workDir, testResult.FileName)
 			if err != nil {
@@ -260,7 +260,7 @@ func (v Vitest) GetExamplesAndUnsplitFiles(files []string) ([]plan.TestCase, []s
 	examples, unsplitFiles, err := v.listExamples(files)
 	if err != nil {
 		// Stdout may carry `bktec plan --json` output.
-		fmt.Fprintf(os.Stderr, "Buildkite Test Engine Client: Warning: running %d slow Vitest files whole because their tests couldn't be listed: %v\n", len(files), err)
+		fmt.Fprintf(os.Stderr, "Buildkite Test Engine Client: Warning: running slow Vitest files whole (%d) because their tests couldn't be listed: %v\n", len(files), err)
 		return []plan.TestCase{}, files, nil
 	}
 	return examples, unsplitFiles, nil
@@ -285,7 +285,7 @@ func (v Vitest) listExamples(files []string) ([]plan.TestCase, []string, error) 
 		output, err = runVitestList(cmdName, slices.DeleteFunc(cmdArgs, func(arg string) bool { return arg == noStaticParse }))
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("vitest list failed: %w\noutput: %s", err, output)
+		return nil, nil, fmt.Errorf("vitest list failed (split by example requires Vitest 3 or later): %w\noutput: %s", err, output)
 	}
 
 	data, err := os.ReadFile(listPath)
@@ -364,14 +364,14 @@ func examplesFromVitestList(entries []vitestListEntry, files []string) ([]plan.T
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to get relative path of test file: %v", err)
 		}
-		if !requested[file] {
-			// Vitest matches file filters as substrings, so a line filter for a
-			// requested file would also run this file whole on every node.
-			for path := range requested {
-				if strings.Contains(strings.ToLower(file), strings.ToLower(path)) {
-					unsplittable[path] = true
-				}
+		// Vitest matches file filters as substrings, so a line filter for a
+		// requested file would also run this other file whole on every node.
+		for path := range requested {
+			if path != file && strings.Contains(strings.ToLower(file), strings.ToLower(path)) {
+				unsplittable[path] = true
 			}
+		}
+		if !requested[file] {
 			continue
 		}
 		// Tests registered by an imported module have no location in the file.
@@ -410,7 +410,7 @@ func examplesFromVitestList(entries []vitestListEntry, files []string) ([]plan.T
 		})
 	}
 	if len(entries) > 0 && located == 0 {
-		return nil, nil, fmt.Errorf("vitest list reported no test locations; split by example requires Vitest 3 or later")
+		return nil, nil, fmt.Errorf("vitest list reported no test locations; check the test command doesn't turn off --includeTaskLocation (split by example requires Vitest 3 or later)")
 	}
 
 	examples = slices.DeleteFunc(examples, func(example plan.TestCase) bool {
@@ -508,22 +508,19 @@ func splitLineFilter(path string) (string, int) {
 // dropUnselectedSkippedResults removes tests that line filters left out, which
 // Vitest reports as skipped, so they aren't recorded for another node's tests.
 func dropUnselectedSkippedResults(resultPath string, testCases []plan.TestCase) error {
+	// A file given both whole and with lines runs only its lines, so a whole
+	// path needs no special case.
 	requestedLines := make(map[string]map[int]bool)
-	wholeFiles := make(map[string]bool)
-	for _, testCase := range testCases {
-		file, line := splitLineFilter(testCase.Path)
-		file = filepath.Clean(file)
+	for _, path := range pathsFromTestCases(testCases) {
+		file, line := splitLineFilter(path)
 		if line == 0 {
-			wholeFiles[file] = true
 			continue
 		}
+		file = filepath.Clean(file)
 		if requestedLines[file] == nil {
 			requestedLines[file] = make(map[int]bool)
 		}
 		requestedLines[file][line] = true
-	}
-	for file := range wholeFiles {
-		delete(requestedLines, file)
 	}
 	if len(requestedLines) == 0 {
 		return nil

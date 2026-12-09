@@ -583,6 +583,18 @@ func TestVitestGetExamplesAndUnsplitFiles_SymlinkedCheckout(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, unsplit)
 	require.Len(t, examples, 4)
+
+	vitest := NewVitest(RunnerConfig{
+		TestCommand: "npx vitest run {{testExamples}} --reporter=json --outputFile {{resultPath}}",
+		ResultPath:  filepath.Join(t.TempDir(), "vitest.json"),
+	})
+	result := NewRunResult(nil)
+	require.NoError(t, vitest.Run(result, examples[:1], false))
+	var recorded []string
+	for id := range result.tests {
+		recorded = append(recorded, id)
+	}
+	require.Equal(t, []string{"shapes nested/is deep/split/shapes.spec.ts"}, recorded)
 }
 
 func TestExamplesFromVitestList(t *testing.T) {
@@ -658,6 +670,16 @@ func TestExamplesFromVitestList(t *testing.T) {
 				{Name: "suite > works", File: abs("b.test.ts"), Location: at(3)},
 			},
 			wantExample: []plan.TestCase{example("b.test.ts:3", "suite", "works")},
+			wantUnsplit: []string{"t/a.test.ts"},
+		},
+		{
+			name:  "keeps a file whole when its path matches another requested file",
+			files: []string{"t/a.test.ts", "pkg/t/a.test.ts"},
+			entries: []vitestListEntry{
+				{Name: "suite > works", File: abs("t/a.test.ts"), Location: at(3)},
+				{Name: "suite > works", File: abs("pkg/t/a.test.ts"), Location: at(3)},
+			},
+			wantExample: []plan.TestCase{example("pkg/t/a.test.ts:3", "suite", "works")},
 			wantUnsplit: []string{"t/a.test.ts"},
 		},
 		{
@@ -906,8 +928,15 @@ func TestDropUnselectedSkippedResults(t *testing.T) {
 			wantCounts: [3]int{3, 2, 0},
 		},
 		{
-			name:       "keeps every result when the file also runs whole",
-			testCases:  []plan.TestCase{{Path: "lines.test.ts:3"}, {Path: "lines.test.ts"}},
+			// Vitest runs only the lines of a file that is also given whole.
+			name:       "drops unselected tests when the file is also given whole",
+			testCases:  []plan.TestCase{{Path: "lines.test.ts:3"}, {Path: "lines.test.ts:7"}, {Path: "lines.test.ts"}},
+			wantTitles: []string{"selected", "skipped on a selected line", "whole file skip"},
+			wantCounts: [3]int{3, 2, 0},
+		},
+		{
+			name:       "leaves the report alone without line filters",
+			testCases:  []plan.TestCase{{Path: "lines.test.ts"}, {Format: plan.TestCaseFormatSelector, Value: "whole.test.ts"}},
 			wantTitles: []string{"selected", "skipped on a selected line", "unselected", "unselected todo", "whole file skip"},
 			wantCounts: [3]int{5, 3, 1},
 		},
