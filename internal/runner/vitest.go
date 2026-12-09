@@ -250,13 +250,23 @@ func (v Vitest) GetExamples(files []string) ([]plan.TestCase, error) {
 	return examples, err
 }
 
-// GetExamplesAndUnsplitFiles lists tests as "file:line" examples, which Vitest 3
-// and later can run alone, and returns the files it cannot split.
+// GetExamplesAndUnsplitFiles lists tests as "file:line" examples and returns the
+// files it can't split. A listing failure runs every file whole, not fails the plan.
 func (v Vitest) GetExamplesAndUnsplitFiles(files []string) ([]plan.TestCase, []string, error) {
 	if len(files) == 0 {
 		return []plan.TestCase{}, nil, nil
 	}
 
+	examples, unsplitFiles, err := v.listExamples(files)
+	if err != nil {
+		// Stdout may carry `bktec plan --json` output.
+		fmt.Fprintf(os.Stderr, "Buildkite Test Engine Client: Warning: running %d slow Vitest files whole because their tests couldn't be listed: %v\n", len(files), err)
+		return []plan.TestCase{}, files, nil
+	}
+	return examples, unsplitFiles, nil
+}
+
+func (v Vitest) listExamples(files []string) ([]plan.TestCase, []string, error) {
 	tmpDir, err := os.MkdirTemp("", "vitest-list-*")
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create temporary directory for vitest list: %w", err)
@@ -269,20 +279,19 @@ func (v Vitest) GetExamplesAndUnsplitFiles(files []string) ([]plan.TestCase, []s
 		return nil, nil, err
 	}
 
-	debug.Printf("Running `%s %s` to list tests", cmdName, strings.Join(cmdArgs, " "))
-
-	var output bytes.Buffer
-	cmd := exec.Command(cmdName, cmdArgs...)
-	cmd.Stdout = &output
-	cmd.Stderr = &output
-	if err := cmd.Run(); err != nil {
-		return nil, nil, fmt.Errorf("failed to list vitest tests: %w\noutput: %s", err, output.String())
+	output, err := runVitestList(cmdName, cmdArgs)
+	// Vitest 3 doesn't know --no-static-parse; it also lists at run time without it.
+	if err != nil && strings.Contains(output, "Unknown option") && strings.Contains(output, "staticParse") {
+		output, err = runVitestList(cmdName, slices.DeleteFunc(cmdArgs, func(arg string) bool { return arg == noStaticParse }))
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("vitest list failed: %w\noutput: %s", err, output)
 	}
 
 	data, err := os.ReadFile(listPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		// Vitest can exit successfully without writing the list when a file fails to collect.
-		return nil, nil, fmt.Errorf("vitest list wrote no test list, which happens when a test file fails to collect (split by example requires Vitest 3 or later)\noutput: %s", output.String())
+		return nil, nil, fmt.Errorf("vitest list wrote no test list, which happens when a test file fails to collect\noutput: %s", output)
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to read vitest test list: %w", err)
@@ -296,6 +305,31 @@ func (v Vitest) GetExamplesAndUnsplitFiles(files []string) ([]plan.TestCase, []s
 	return examplesFromVitestList(entries, files)
 }
 
+const noStaticParse = "--no-static-parse"
+
+// realWorkDir resolves symlinks in the working directory, because Vitest
+// reports test files by their real path.
+func realWorkDir() (string, error) {
+	workDir, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("failed to get current working directory: %v", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(workDir); err == nil {
+		return resolved, nil
+	}
+	return workDir, nil
+}
+
+func runVitestList(cmdName string, cmdArgs []string) (string, error) {
+	debug.Printf("Running `%s %s` to list tests", cmdName, strings.Join(cmdArgs, " "))
+	var output bytes.Buffer
+	cmd := exec.Command(cmdName, cmdArgs...)
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	err := cmd.Run()
+	return output.String(), err
+}
+
 type vitestListEntry struct {
 	Name     string          `json:"name"`
 	File     string          `json:"file"`
@@ -307,9 +341,9 @@ type vitestLocation struct {
 }
 
 func examplesFromVitestList(entries []vitestListEntry, files []string) ([]plan.TestCase, []string, error) {
-	workDir, err := os.Getwd()
+	workDir, err := realWorkDir()
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get current working directory: %v", err)
+		return nil, nil, err
 	}
 
 	requested := make(map[string]bool, len(files))
@@ -321,23 +355,37 @@ func examplesFromVitestList(entries []vitestListEntry, files []string) ([]plan.T
 	seenPaths := make(map[string]bool)
 	splitFiles := make(map[string]bool)
 	unsplittable := make(map[string]bool)
+	located := 0
 	for _, entry := range entries {
+		if entry.Location != nil {
+			located++
+		}
 		file, err := filepath.Rel(workDir, entry.File)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to get relative path of test file: %v", err)
 		}
-		// Vitest matches file filters as substrings, so it can list files that weren't asked for.
 		if !requested[file] {
+			// Vitest matches file filters as substrings, so a line filter for a
+			// requested file would also run this file whole on every node.
+			for path := range requested {
+				if strings.Contains(strings.ToLower(file), strings.ToLower(path)) {
+					unsplittable[path] = true
+				}
+			}
 			continue
 		}
+		// Tests registered by an imported module have no location in the file.
 		if entry.Location == nil {
-			return nil, nil, fmt.Errorf("vitest list reported no location for %q in %s; split by example requires Vitest 3 or later", entry.Name, file)
+			unsplittable[file] = true
+			continue
 		}
 
-		// Test Engine rejects examples with a blank scope, so a file with a
-		// top-level test has to run whole.
+		// Test Engine rejects examples with a blank scope, such as top-level
+		// tests, so their files run whole.
 		titles := strings.Split(entry.Name, " > ")
-		if len(titles) == 1 {
+		scope := strings.Join(titles[:len(titles)-1], " ")
+		name := titles[len(titles)-1]
+		if strings.TrimSpace(scope) == "" || strings.TrimSpace(name) == "" {
 			unsplittable[file] = true
 			continue
 		}
@@ -357,9 +405,12 @@ func examplesFromVitestList(entries []vitestListEntry, files []string) ([]plan.T
 			Format:     plan.TestCaseFormatExample,
 			Identifier: path,
 			Path:       path,
-			Scope:      strings.Join(titles[:len(titles)-1], " "),
-			Name:       titles[len(titles)-1],
+			Scope:      scope,
+			Name:       name,
 		})
+	}
+	if len(entries) > 0 && located == 0 {
+		return nil, nil, fmt.Errorf("vitest list reported no test locations; split by example requires Vitest 3 or later")
 	}
 
 	examples = slices.DeleteFunc(examples, func(example plan.TestCase) bool {
@@ -386,10 +437,18 @@ func (v Vitest) listCommandNameAndArgs(files []string, listPath string, unusedRe
 		return "", nil, err
 	}
 
-	vitestIdx := slices.IndexFunc(words, func(word string) bool {
+	isVitest := func(word string) bool {
 		base := filepath.Base(word)
-		return base == "vitest" || strings.HasPrefix(base, "vitest@")
-	})
+		return base == "vitest" || base == "vitest.mjs" || strings.HasPrefix(base, "vitest@")
+	}
+	// An earlier word can name the package, as in `npx -p vitest@3 vitest run`.
+	vitestIdx := slices.IndexFunc(words, func(word string) bool { return isVitest(word) })
+	for i := range words[:max(len(words)-1, 0)] {
+		if isVitest(words[i]) && words[i+1] == "run" {
+			vitestIdx = i
+			break
+		}
+	}
 	if vitestIdx < 0 {
 		return "", nil, fmt.Errorf("couldn't find vitest in test command %q, which split by example needs to list tests", v.TestCommand)
 	}
@@ -416,6 +475,15 @@ func (v Vitest) listCommandNameAndArgs(files []string, listPath string, unusedRe
 	})
 	if !hasTaskLocation {
 		words = append(words, "--includeTaskLocation")
+	}
+	// Vitest 5 lists by parsing the source by default, which misses tests that
+	// helpers register and names test.each rows by their template.
+	hasStaticParse := slices.ContainsFunc(words, func(word string) bool {
+		return strings.HasPrefix(word, "--static-parse") || strings.HasPrefix(word, "--staticParse") ||
+			strings.HasPrefix(word, "--no-static-parse") || strings.HasPrefix(word, "--no-staticParse")
+	})
+	if !hasStaticParse {
+		words = append(words, noStaticParse)
 	}
 	// Without "=", Vitest reads --json as a flag and the path as a file filter.
 	words = append(words, "--json="+listPath)
@@ -475,9 +543,9 @@ func dropUnselectedSkippedResults(resultPath string, testCases []plan.TestCase) 
 		return nil
 	}
 
-	workDir, err := os.Getwd()
+	workDir, err := realWorkDir()
 	if err != nil {
-		return fmt.Errorf("failed to get current working directory: %v", err)
+		return err
 	}
 
 	droppedByStatus := make(map[string]int)

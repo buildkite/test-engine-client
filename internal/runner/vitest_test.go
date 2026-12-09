@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/buildkite/test-engine-client/v3/internal/plan"
@@ -499,35 +500,93 @@ func TestVitestGetExamplesAndUnsplitFiles(t *testing.T) {
 	}
 }
 
-func TestVitestGetExamples_CollectionError(t *testing.T) {
-	changeCwd(t, "./testdata/vitest")
-
-	brokenFile := "split/broken.spec.ts"
-	if err := os.WriteFile(brokenFile, []byte("throw new Error('broken on import')\n"), 0600); err != nil {
+// fakeVitest writes an executable named vitest that runs script, and returns a
+// test command that invokes it.
+func fakeVitest(t *testing.T, script string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "vitest")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.Remove(brokenFile) })
-
-	vitest := NewVitest(RunnerConfig{})
-	_, err := vitest.GetExamples([]string{brokenFile, "split/shapes.spec.ts"})
-	require.ErrorContains(t, err, "broken on import")
+	return path + " run {{testExamples}} --outputFile {{resultPath}}"
 }
 
-func TestVitestGetExamples_NoTestList(t *testing.T) {
-	fakeVitest := filepath.Join(t.TempDir(), "vitest")
-	if err := os.WriteFile(fakeVitest, []byte("#!/bin/sh\necho 'collection failed'\n"), 0700); err != nil {
+func TestVitestGetExamples_ListFailureRunsFilesWhole(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		script  string
+		wantErr string
+	}{
+		{name: "list exits with an error", script: "echo 'Error: broken on import'; exit 1", wantErr: "broken on import"},
+		{name: "list writes no test list", script: "echo 'collection failed'", wantErr: "vitest list wrote no test list"},
+		{name: "no vitest in the test command", wantErr: "couldn't find vitest in test command"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testCommand := "yarn test {{testExamples}}"
+			if tc.script != "" {
+				testCommand = fakeVitest(t, tc.script)
+			}
+			vitest := NewVitest(RunnerConfig{TestCommand: testCommand})
+			files := []string{"a.test.ts", "b.test.ts"}
+
+			_, _, err := vitest.listExamples(files)
+			require.ErrorContains(t, err, tc.wantErr)
+
+			examples, unsplit, err := vitest.GetExamplesAndUnsplitFiles(files)
+			require.NoError(t, err)
+			require.Empty(t, examples)
+			require.Equal(t, files, unsplit)
+		})
+	}
+}
+
+func TestVitestGetExamples_RetriesWithoutStaticParseOption(t *testing.T) {
+	argsLog := filepath.Join(t.TempDir(), "args.log")
+	// Mimics Vitest 3, which rejects --no-static-parse, then lists normally.
+	script := fmt.Sprintf(`echo "$@" >> %q
+for arg in "$@"; do
+  case "$arg" in
+    --no-static-parse) echo 'CACError: Unknown option `+"`--staticParse`"+`' >&2; exit 1 ;;
+    --json=*) json="${arg#--json=}" ;;
+  esac
+done
+printf '[{"name":"suite > works","file":"%%s/a.test.ts","location":{"line":3}}]' "$(pwd -P)" > "$json"`, argsLog)
+	vitest := NewVitest(RunnerConfig{TestCommand: fakeVitest(t, script)})
+
+	examples, unsplit, err := vitest.listExamples([]string{"a.test.ts"})
+	require.NoError(t, err)
+	require.Empty(t, unsplit)
+	require.Equal(t, []plan.TestCase{{Format: plan.TestCaseFormatExample, Identifier: "a.test.ts:3", Path: "a.test.ts:3", Scope: "suite", Name: "works"}}, examples)
+
+	data, err := os.ReadFile(argsLog)
+	require.NoError(t, err)
+	calls := strings.Split(strings.TrimSpace(string(data)), "\n")
+	require.Len(t, calls, 2)
+	require.Contains(t, calls[0], "--no-static-parse")
+	require.NotContains(t, calls[1], "--no-static-parse")
+}
+
+func TestVitestGetExamplesAndUnsplitFiles_SymlinkedCheckout(t *testing.T) {
+	target, err := filepath.Abs("./testdata/vitest")
+	if err != nil {
 		t.Fatal(err)
 	}
+	link := filepath.Join(t.TempDir(), "checkout")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	changeCwd(t, link)
+	// os.Getwd returns the symlinked path only when PWD names it, as a shell sets it.
+	t.Setenv("PWD", link)
 
-	vitest := NewVitest(RunnerConfig{TestCommand: fakeVitest + " run {{testExamples}} --outputFile {{resultPath}}"})
-	_, err := vitest.GetExamples([]string{"a.test.ts"})
-	require.ErrorContains(t, err, "vitest list wrote no test list")
-	require.ErrorContains(t, err, "Vitest 3 or later")
-	require.ErrorContains(t, err, "collection failed")
+	examples, unsplit, err := NewVitest(RunnerConfig{}).GetExamplesAndUnsplitFiles([]string{"split/shapes.spec.ts"})
+	require.NoError(t, err)
+	require.Empty(t, unsplit)
+	require.Len(t, examples, 4)
 }
 
 func TestExamplesFromVitestList(t *testing.T) {
-	workDir, err := os.Getwd()
+	workDir, err := realWorkDir()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -591,13 +650,38 @@ func TestExamplesFromVitestList(t *testing.T) {
 			wantUnsplit: []string{"skipped.test.ts"},
 		},
 		{
-			name:  "ignores files matched only by substring",
-			files: []string{"a.test.ts"},
+			name:  "keeps a file whole when its path also matches another file",
+			files: []string{"t/a.test.ts", "b.test.ts"},
 			entries: []vitestListEntry{
+				{Name: "suite > works", File: abs("t/a.test.ts"), Location: at(3)},
+				{Name: "suite > works", File: abs("pkg/T/a.test.ts"), Location: at(3)},
+				{Name: "suite > works", File: abs("b.test.ts"), Location: at(3)},
+			},
+			wantExample: []plan.TestCase{example("b.test.ts:3", "suite", "works")},
+			wantUnsplit: []string{"t/a.test.ts"},
+		},
+		{
+			name:  "keeps a file with a blank describe title whole",
+			files: []string{"empty.test.ts", "space.test.ts", "a.test.ts"},
+			entries: []vitestListEntry{
+				{Name: "suite > works", File: abs("empty.test.ts"), Location: at(3)},
+				{Name: " > in blank describe", File: abs("empty.test.ts"), Location: at(6)},
+				{Name: "  > in space describe", File: abs("space.test.ts"), Location: at(4)},
 				{Name: "suite > works", File: abs("a.test.ts"), Location: at(3)},
-				{Name: "suite > works", File: abs("other/a.test.ts"), Location: at(3)},
 			},
 			wantExample: []plan.TestCase{example("a.test.ts:3", "suite", "works")},
+			wantUnsplit: []string{"empty.test.ts", "space.test.ts"},
+		},
+		{
+			name:  "keeps a file with a test registered by an import whole",
+			files: []string{"shared.test.ts", "a.test.ts"},
+			entries: []vitestListEntry{
+				{Name: "shared > registered at import", File: abs("shared.test.ts")},
+				{Name: "shared > local", File: abs("shared.test.ts"), Location: at(5)},
+				{Name: "suite > works", File: abs("a.test.ts"), Location: at(3)},
+			},
+			wantExample: []plan.TestCase{example("a.test.ts:3", "suite", "works")},
+			wantUnsplit: []string{"shared.test.ts"},
 		},
 		{
 			name:    "requires locations",
@@ -625,13 +709,29 @@ func TestExamplesFromVitestList(t *testing.T) {
 
 func TestVitestListCommandNameAndArgs(t *testing.T) {
 	files := []string{"a.test.ts", "b.test.ts"}
-	listFlags := []string{"--includeTaskLocation", "--json=/tmp/list.json"}
+	listFlags := []string{"--includeTaskLocation", "--no-static-parse", "--json=/tmp/list.json"}
 
 	for _, tc := range []struct {
 		testCommand string
 		want        []string
 		wantErr     string
 	}{
+		{
+			testCommand: "npx -p vitest@3 vitest run {{testExamples}}",
+			want:        append([]string{"npx", "-p", "vitest@3", "vitest", "list", "a.test.ts", "b.test.ts"}, listFlags...),
+		},
+		{
+			testCommand: "yarn --cwd packages/vitest vitest run {{testExamples}}",
+			want:        append([]string{"yarn", "--cwd", "packages/vitest", "vitest", "list", "a.test.ts", "b.test.ts"}, listFlags...),
+		},
+		{
+			testCommand: "node node_modules/vitest/vitest.mjs run {{testExamples}}",
+			want:        append([]string{"node", "node_modules/vitest/vitest.mjs", "list", "a.test.ts", "b.test.ts"}, listFlags...),
+		},
+		{
+			testCommand: "npx vitest run {{testExamples}} --static-parse",
+			want:        []string{"npx", "vitest", "list", "a.test.ts", "b.test.ts", "--static-parse", "--includeTaskLocation", "--json=/tmp/list.json"},
+		},
 		{
 			testCommand: "npx vitest run {{testExamples}} --reporter=default --reporter=json --outputFile {{resultPath}}",
 			want:        append([]string{"npx", "vitest", "list", "a.test.ts", "b.test.ts", "--reporter=default", "--reporter=json", "--outputFile", "/tmp/unused.json"}, listFlags...),
@@ -646,7 +746,7 @@ func TestVitestListCommandNameAndArgs(t *testing.T) {
 		},
 		{
 			testCommand: "npx vitest run {{testExamples}} --includeTaskLocation",
-			want:        []string{"npx", "vitest", "list", "a.test.ts", "b.test.ts", "--includeTaskLocation", "--json=/tmp/list.json"},
+			want:        []string{"npx", "vitest", "list", "a.test.ts", "b.test.ts", "--includeTaskLocation", "--no-static-parse", "--json=/tmp/list.json"},
 		},
 		{
 			testCommand: "yarn test {{testExamples}}",

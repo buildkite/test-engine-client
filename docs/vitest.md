@@ -69,10 +69,18 @@ This requires Vitest 3 or later. bktec lists the tests in each slow file with `v
 Some tests and files cannot be split further:
 
 - Tests that share a line, such as the rows of a `test.each` or tests created in a loop, always run together, and Test Engine estimates their duration from the first of them.
-- Files with a test outside any `describe` block, or with only skipped tests, run as whole files.
-- If a slow file fails to collect, `vitest list` fails and bktec stops with its error.
+- These files run whole:
+  - files with a test outside any `describe` block, or inside a `describe` with a blank title
+  - files with only skipped tests
+  - files with tests registered by an imported module
+  - files whose path is part of another test file's path, such as `a.test.ts` and `pkg/a.test.ts`, because Vitest matches file filters by substring
+- If bktec can't list the tests, for example because a file fails to collect or the test command doesn't run `vitest`, it prints a warning and runs the slow files whole.
 
-A custom test command must still contain `vitest`, `{{testExamples}}` and the JSON reporter options, so bktec can list the tests and read their results.
+Skipped and todo tests (`it.skip`, `it.todo`, `describe.skip`) in a split file aren't reported, because no worker runs that file whole.
+
+Split by example only removes the tests a worker didn't run from the results that bktec uploads. If you also upload results with the [JavaScript test collector](https://buildkite.com/docs/test-engine/test-collection/javascript-collectors), each worker reports the tests it didn't run as skipped, so upload results with bktec (`BUILDKITE_TEST_ENGINE_UPLOAD_RESULTS=true`) instead.
+
+A custom test command must run `vitest` (for example `npx vitest run` or `yarn vitest run`) and keep the JSON reporter options, so bktec can list the tests and read their results.
 
 ## Automatically retry failed tests
 You can configure bktec to automatically retry failed tests using the `BUILDKITE_TEST_ENGINE_RETRY_COUNT` environment variable. When this variable is set to a number greater than `0`, bktec will retry each failed test up to the specified number of times, using the following command:
