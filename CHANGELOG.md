@@ -1,6 +1,9 @@
 # Changelog
 ## Unreleased
 
+## 3.8.1 - 2026-12-09
+- Fix Jest and Vitest local retries recording an extra skipped execution for every test that didn't run again, when bktest uploads results.
+
 ## 3.8.0 - 2026-12-08
 - Raise the largest batch report a persistent runner can submit from 64 MiB to 128 MiB, and make it configurable with `--runner-max-result-mib`. A larger report now errors with its batch ID, size, and the limit, instead of a broken pipe.
 - Add an [opt-in Test Scheduler endpoint](./docs/pool-run.md#use-the-dedicated-test-scheduler-endpoint) without changing Test Engine URLs or authentication.

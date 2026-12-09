@@ -46,7 +46,7 @@ func PoolConsume(ctx context.Context, cfg *config.Config, files string, retries 
 		return consumeBatches(ctx, source, func(ctx context.Context, batch runnerexec.Batch, retry bool) runnerexec.Result {
 			result := runPoolCommand(ctx, testRunner, batch, retry)
 			if ctx.Err() == nil {
-				uploadResults(ctx, uploads, cfg, testRunner)
+				uploadResults(ctx, uploads, cfg, testRunner, retry)
 			}
 			return result
 		})

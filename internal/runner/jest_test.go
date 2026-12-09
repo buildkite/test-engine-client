@@ -693,3 +693,35 @@ func TestParseNativeJestReport(t *testing.T) {
 		}
 	}
 }
+
+func TestOmitNotRunJestTests(t *testing.T) {
+	// A Vitest 5 retry of "a > b c" with the pattern ^(a b c|a > b c)$ runs the
+	// top-level "a > b c" too, but not "a b > c", which Jest would run. Tests that
+	// didn't run have no duration; "d" ran and then called ctx.skip().
+	report := `{"numTotalTests":6,"testResults":[
+		{"name":"/app/a.test.js","status":"failed","assertionResults":[
+			{"ancestorTitles":["a"],"title":"b c","status":"failed","duration":2,"location":{"line":3,"column":3}},
+			{"ancestorTitles":["a b"],"title":"c","status":"skipped","duration":null},
+			{"ancestorTitles":[],"title":"a > b c","status":"passed","duration":1},
+			{"ancestorTitles":["a"],"title":"d","status":"skipped","duration":0.9},
+			{"ancestorTitles":["a"],"title":"other","status":"pending","duration":null},
+			{"ancestorTitles":["a"],"title":"later","status":"todo"}
+		]},
+		{"name":"/app/broken.test.js","status":"failed","message":"Cannot find module","assertionResults":[]}
+	]}`
+
+	got, err := OmitNotRunJestTests([]byte(report))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := `{"numTotalTests":6,"testResults":[
+		{"name":"/app/a.test.js","status":"failed","assertionResults":[
+			{"ancestorTitles":["a"],"title":"b c","status":"failed","duration":2,"location":{"line":3,"column":3}},
+			{"ancestorTitles":[],"title":"a > b c","status":"passed","duration":1},
+			{"ancestorTitles":["a"],"title":"d","status":"skipped","duration":0.9}
+		]},
+		{"name":"/app/broken.test.js","status":"failed","message":"Cannot find module","assertionResults":[]}
+	]}`
+	assert.JSONEq(t, want, string(got))
+}
