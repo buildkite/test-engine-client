@@ -1,11 +1,17 @@
 package runner
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/buildkite/test-engine-client/v3/internal/debug"
@@ -47,7 +53,7 @@ func NewVitest(v RunnerConfig) Vitest {
 func (v Vitest) SupportedFeatures() SupportedFeatures {
 	return SupportedFeatures{
 		SplitByFile:     true,
-		SplitByExample:  false,
+		SplitByExample:  true,
 		FilterTestFiles: true,
 		FilterTestByTag: false,
 		AutoRetry:       true,
@@ -90,6 +96,10 @@ func (v Vitest) Run(result *RunResult, testCases []plan.TestCase, retry bool) er
 
 	cmdErr := runAndForwardSignal(cmd)
 
+	if err := dropUnselectedSkippedResults(v.ResultPath, testCases); err != nil {
+		fmt.Printf("Buildkite Test Engine Client: Failed to remove unselected tests from the Vitest report: %v\n", err)
+	}
+
 	// Vitest exits with a non-zero status code when there are test failures,
 	// so we should always attempt to parse the report even if the command returns an error.
 	report, parseErr := ParseJestReport(v.ResultPath)
@@ -103,6 +113,10 @@ func (v Vitest) Run(result *RunResult, testCases []plan.TestCase, retry bool) er
 		return cmdErr
 	}
 
+	workDir, err := realWorkDir()
+	if err != nil {
+		return err
+	}
 	for _, testResult := range report.TestResults {
 		// A TestResult with status "failed" but no AssertionResults indicates a
 		// file-level runtime error (e.g. an import that throws).
@@ -129,10 +143,6 @@ func (v Vitest) Run(result *RunResult, testCases []plan.TestCase, retry bool) er
 				status = TestStatusUnknown
 			}
 
-			workDir, err := os.Getwd()
-			if err != nil {
-				return fmt.Errorf("failed to get current working directory: %v", err)
-			}
 			testPath, err := filepath.Rel(workDir, testResult.FileName)
 			if err != nil {
 				return fmt.Errorf("failed to get relative path of test file: %v", err)
@@ -232,4 +242,504 @@ func (v Vitest) CommandNameAndArgs(testCases []plan.TestCase, retry bool) (strin
 	words = slices.Replace(words, outputIdx, outputIdx+1, v.ResultPath)
 
 	return words[0], words[1:], nil
+}
+
+// GetExamples returns the tests in the given files that can run on their own.
+func (v Vitest) GetExamples(files []string) ([]plan.TestCase, error) {
+	examples, _, err := v.GetExamplesAndUnsplitFiles(files)
+	return examples, err
+}
+
+// GetExamplesAndUnsplitFiles lists tests as "file:line" examples and returns the
+// files it can't split. A listing failure runs every file whole, not fails the plan.
+func (v Vitest) GetExamplesAndUnsplitFiles(files []string) ([]plan.TestCase, []string, error) {
+	if len(files) == 0 {
+		return []plan.TestCase{}, nil, nil
+	}
+
+	examples, unsplitFiles, err := v.listExamples(files)
+	if err != nil {
+		// Stdout may carry `bktec plan --json` output.
+		fmt.Fprintf(os.Stderr, "Buildkite Test Engine Client: Warning: running slow Vitest files whole (%d) because their tests couldn't be listed: %v\n", len(files), err)
+		return []plan.TestCase{}, files, nil
+	}
+	return examples, unsplitFiles, nil
+}
+
+func (v Vitest) listExamples(files []string) ([]plan.TestCase, []string, error) {
+	tmpDir, err := os.MkdirTemp("", "vitest-list-*")
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to create temporary directory for vitest list: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+	listPath := filepath.Join(tmpDir, "list.json")
+
+	cmdName, cmdArgs, err := v.listCommandNameAndArgs(files, listPath, filepath.Join(tmpDir, "unused.json"))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	output, err := runVitest(cmdName, cmdArgs)
+	// Vitest 3 and 4.0 don't know --no-static-parse, and list at run time without it.
+	if err != nil && strings.Contains(output, "Unknown option") && strings.Contains(output, "staticParse") {
+		output, err = runVitest(cmdName, slices.DeleteFunc(cmdArgs, func(arg string) bool { return arg == noStaticParse }))
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("vitest list failed (split by example requires Vitest 3 or later): %w\noutput: %s", err, outputTail(output))
+	}
+
+	data, err := os.ReadFile(listPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		// Vitest can exit successfully without writing the list when a file fails to collect.
+		return nil, nil, fmt.Errorf("vitest list wrote no test list, for example because a test file failed to collect\noutput: %s", outputTail(output))
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read vitest test list: %w", err)
+	}
+
+	var entries []vitestListEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return nil, nil, fmt.Errorf("failed to parse vitest test list: %w", err)
+	}
+
+	testsPerLine, err := v.countTestsPerLine(files, filepath.Join(tmpDir, "all.json"))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return examplesFromVitestList(entries, files, testsPerLine)
+}
+
+// countTestsPerLine counts every test on each "file:line", including skipped tests
+// that `vitest list` omits. Its name pattern matches nothing, so no hook or test runs.
+func (v Vitest) countTestsPerLine(files []string, reportPath string) (map[string]int, error) {
+	words, err := shellquote.Split(v.TestCommand)
+	if err != nil {
+		return nil, err
+	}
+	if idx := slices.Index(words, "{{testExamples}}"); idx >= 0 {
+		words = slices.Replace(words, idx, idx+1, files...)
+	} else {
+		words = append(words, files...)
+	}
+	idx := slices.Index(words, "{{resultPath}}")
+	if idx < 0 {
+		return nil, fmt.Errorf("couldn't find '{{resultPath}}' sentinel in test command")
+	}
+	words[idx] = reportPath
+	words = appendFlagIfAbsent(words, "--includeTaskLocation")
+	words = appendFlagIfAbsent(words, "--passWithNoTests")
+	words = append(words, "--testNamePattern=a^")
+
+	output, err := runVitest(words[0], words[1:])
+	if err != nil {
+		return nil, fmt.Errorf("collecting vitest tests failed: %w\noutput: %s", err, outputTail(output))
+	}
+
+	data, err := os.ReadFile(reportPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read vitest collection report: %w\noutput: %s", err, outputTail(output))
+	}
+	var report struct {
+		TestResults []struct {
+			Name             string `json:"name"`
+			AssertionResults []struct {
+				Location *vitestLocation `json:"location"`
+			} `json:"assertionResults"`
+		} `json:"testResults"`
+	}
+	if err := json.Unmarshal(data, &report); err != nil {
+		return nil, fmt.Errorf("failed to parse vitest collection report: %w", err)
+	}
+
+	workDir, err := realWorkDir()
+	if err != nil {
+		return nil, err
+	}
+	counts := make(map[string]int)
+	for _, testResult := range report.TestResults {
+		file, err := filepath.Rel(workDir, testResult.Name)
+		if err != nil {
+			continue
+		}
+		for _, assertion := range testResult.AssertionResults {
+			if assertion.Location != nil {
+				counts[fmt.Sprintf("%s:%d", file, assertion.Location.Line)]++
+			}
+		}
+	}
+	return counts, nil
+}
+
+// appendFlagIfAbsent appends a boolean flag unless the command already sets
+// it, because Vitest rejects an option given twice.
+func appendFlagIfAbsent(words []string, flag string) []string {
+	if slices.ContainsFunc(words, func(word string) bool { return word == flag || strings.HasPrefix(word, flag+"=") }) {
+		return words
+	}
+	return append(words, flag)
+}
+
+// outputTail keeps the end of Vitest's output, where its errors are, so a
+// broken project doesn't flood the log.
+func outputTail(output string) string {
+	const limit = 4000
+	if len(output) <= limit {
+		return output
+	}
+	return "…" + output[len(output)-limit:]
+}
+
+// vitestFilterMatches reports whether Vitest's filter for requested also selects listed.
+// Vitest matches by substring relative to each project root, so try every leading directory.
+func vitestFilterMatches(requested, listed string) bool {
+	requested = strings.ToLower(filepath.ToSlash(requested))
+	listed = strings.ToLower(filepath.ToSlash(listed))
+	dir := 0
+	for {
+		if strings.HasPrefix(listed, requested[:dir]) && strings.Contains(listed[dir:], requested[dir:]) {
+			return true
+		}
+		next := strings.Index(requested[dir:], "/")
+		if next < 0 {
+			return false
+		}
+		dir += next + 1
+	}
+}
+
+const noStaticParse = "--no-static-parse"
+
+// realWorkDir resolves symlinks in the working directory, because Vitest
+// reports test files by their real path.
+func realWorkDir() (string, error) {
+	workDir, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("failed to get current working directory: %v", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(workDir); err == nil {
+		return resolved, nil
+	}
+	return workDir, nil
+}
+
+func runVitest(cmdName string, cmdArgs []string) (string, error) {
+	debug.Printf("Running `%s %s` to list tests", cmdName, strings.Join(cmdArgs, " "))
+	var output bytes.Buffer
+	cmd := exec.Command(cmdName, cmdArgs...)
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	err := cmd.Run()
+	return output.String(), err
+}
+
+type vitestListEntry struct {
+	Name     string          `json:"name"`
+	File     string          `json:"file"`
+	Location *vitestLocation `json:"location"`
+}
+
+type vitestLocation struct {
+	Line int `json:"line"`
+}
+
+// examplesFromVitestList maps `vitest list` entries to examples. testsPerLine
+// counts all tests on each "file:line", skipped ones included; nil skips that check.
+func examplesFromVitestList(entries []vitestListEntry, files []string, testsPerLine map[string]int) ([]plan.TestCase, []string, error) {
+	workDir, err := realWorkDir()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	requested := make(map[string]bool, len(files))
+	for _, file := range files {
+		requested[filepath.Clean(file)] = true
+	}
+
+	var examples []plan.TestCase
+	seenPaths := make(map[string]bool)
+	splitFiles := make(map[string]bool)
+	unsplittable := make(map[string]bool)
+	listedFiles := make(map[string]bool)
+	listedPerLine := make(map[string]int)
+	located := 0
+	for _, entry := range entries {
+		if entry.Location != nil {
+			located++
+		}
+		file, err := filepath.Rel(workDir, entry.File)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to get relative path of test file: %v", err)
+		}
+		listedFiles[file] = true
+		if !requested[file] {
+			continue
+		}
+		// Tests registered by an imported module have no location in the file.
+		if entry.Location == nil {
+			unsplittable[file] = true
+			continue
+		}
+
+		// Test Engine rejects examples with a blank scope, such as top-level
+		// tests, so their files run whole.
+		titles := strings.Split(entry.Name, " > ")
+		scope := strings.Join(titles[:len(titles)-1], " ")
+		name := titles[len(titles)-1]
+		if strings.TrimSpace(scope) == "" || strings.TrimSpace(name) == "" {
+			unsplittable[file] = true
+			continue
+		}
+
+		// A line filter runs every test on its line, such as test.each rows, so
+		// one example per line keeps the line from running on several nodes.
+		path := fmt.Sprintf("%s:%d", file, entry.Location.Line)
+		listedPerLine[path]++
+		if seenPaths[path] {
+			continue
+		}
+		seenPaths[path] = true
+		splitFiles[file] = true
+
+		// A title containing " > " is split in the wrong place. That only
+		// loses its timing history: the example still runs by line.
+		examples = append(examples, plan.TestCase{
+			Format:     plan.TestCaseFormatExample,
+			Identifier: path,
+			Path:       path,
+			Scope:      scope,
+			Name:       name,
+		})
+	}
+	if len(entries) > 0 && located == 0 {
+		return nil, nil, fmt.Errorf("vitest list reported no test locations; check the test command doesn't turn off --includeTaskLocation (split by example requires Vitest 3 or later)")
+	}
+
+	// A line filter also runs a skipped test that shares a requested line,
+	// such as an it.skipIf row in a loop, so such files run whole.
+	if testsPerLine != nil {
+		for path, listed := range listedPerLine {
+			if testsPerLine[path] > listed {
+				file, _ := splitLineFilter(path)
+				unsplittable[file] = true
+			}
+		}
+	}
+
+	// A line filter for a requested file would also run any other file that
+	// Vitest's substring filter matches, whole, on every node.
+	for path := range requested {
+		for listed := range listedFiles {
+			if listed != path && vitestFilterMatches(path, listed) {
+				unsplittable[path] = true
+			}
+		}
+	}
+
+	examples = slices.DeleteFunc(examples, func(example plan.TestCase) bool {
+		file, _ := splitLineFilter(example.Path)
+		return unsplittable[file]
+	})
+
+	var unsplitFiles []string
+	for _, file := range files {
+		clean := filepath.Clean(file)
+		if unsplittable[clean] || !splitFiles[clean] {
+			unsplitFiles = append(unsplitFiles, file)
+		}
+	}
+
+	return examples, unsplitFiles, nil
+}
+
+// listCommandNameAndArgs turns the test command into `vitest list`, so the
+// listing uses the same package runner, config and projects as the run.
+func (v Vitest) listCommandNameAndArgs(files []string, listPath string, unusedResultPath string) (string, []string, error) {
+	words, err := shellquote.Split(v.TestCommand)
+	if err != nil {
+		return "", nil, err
+	}
+
+	isVitest := func(word string) bool {
+		base := filepath.Base(word)
+		return base == "vitest" || base == "vitest.mjs" || strings.HasPrefix(base, "vitest@")
+	}
+	// An earlier word can name the package, as in `npx -p vitest@3 vitest run`.
+	vitestIdx := slices.IndexFunc(words, func(word string) bool { return isVitest(word) })
+	for i := range words[:max(len(words)-1, 0)] {
+		if isVitest(words[i]) && words[i+1] == "run" {
+			vitestIdx = i
+			break
+		}
+	}
+	if vitestIdx < 0 {
+		return "", nil, fmt.Errorf("couldn't find vitest in test command %q, which split by example needs to list tests", v.TestCommand)
+	}
+	if vitestIdx+1 < len(words) && words[vitestIdx+1] == "run" {
+		words[vitestIdx+1] = "list"
+	} else {
+		words = slices.Insert(words, vitestIdx+1, "list")
+	}
+
+	if idx := slices.Index(words, "{{testExamples}}"); idx >= 0 {
+		words = slices.Replace(words, idx, idx+1, files...)
+	} else {
+		words = append(words, files...)
+	}
+
+	// Keep the command's reporter options valid without touching the real result file.
+	if idx := slices.Index(words, "{{resultPath}}"); idx >= 0 {
+		words[idx] = unusedResultPath
+	}
+
+	words = appendFlagIfAbsent(words, "--includeTaskLocation")
+	// Vitest 5 lists by parsing the source by default, which misses tests that
+	// helpers register and names test.each rows by their template.
+	hasStaticParse := slices.ContainsFunc(words, func(word string) bool {
+		return strings.HasPrefix(word, "--static-parse") || strings.HasPrefix(word, "--staticParse") ||
+			strings.HasPrefix(word, "--no-static-parse") || strings.HasPrefix(word, "--no-staticParse")
+	})
+	if !hasStaticParse {
+		words = append(words, noStaticParse)
+	}
+	// Without "=", Vitest reads --json as a flag and the path as a file filter.
+	words = append(words, "--json="+listPath)
+
+	return words[0], words[1:], nil
+}
+
+// splitLineFilter splits a "file:line" path into its file and line. A path
+// without a line returns line 0.
+func splitLineFilter(path string) (string, int) {
+	idx := strings.LastIndex(path, ":")
+	if idx < 0 {
+		return path, 0
+	}
+	line, err := strconv.Atoi(path[idx+1:])
+	if err != nil || line <= 0 {
+		return path, 0
+	}
+	return path[:idx], line
+}
+
+// dropUnselectedSkippedResults removes tests that line filters left out, which
+// Vitest reports as skipped, so they aren't recorded for another node's tests.
+func dropUnselectedSkippedResults(resultPath string, testCases []plan.TestCase) error {
+	// A file given both whole and with lines runs only its lines, so a whole
+	// path needs no special case.
+	requestedLines := make(map[string]map[int]bool)
+	for _, path := range pathsFromTestCases(testCases) {
+		file, line := splitLineFilter(path)
+		if line == 0 {
+			continue
+		}
+		file = filepath.Clean(file)
+		if requestedLines[file] == nil {
+			requestedLines[file] = make(map[int]bool)
+		}
+		requestedLines[file][line] = true
+	}
+	if len(requestedLines) == 0 {
+		return nil
+	}
+
+	// Run reports a missing or unparseable report itself.
+	data, err := os.ReadFile(resultPath)
+	if err != nil {
+		return nil
+	}
+	var report map[string]json.RawMessage
+	if err := json.Unmarshal(data, &report); err != nil {
+		return nil
+	}
+	var testResults []map[string]json.RawMessage
+	if err := json.Unmarshal(report["testResults"], &testResults); err != nil {
+		return nil
+	}
+
+	workDir, err := realWorkDir()
+	if err != nil {
+		return err
+	}
+
+	droppedByStatus := make(map[string]int)
+	for _, testResult := range testResults {
+		var fileName string
+		if err := json.Unmarshal(testResult["name"], &fileName); err != nil {
+			continue
+		}
+		file, err := filepath.Rel(workDir, fileName)
+		if err != nil {
+			continue
+		}
+		lines, ok := requestedLines[file]
+		if !ok {
+			continue
+		}
+
+		var assertions []json.RawMessage
+		if err := json.Unmarshal(testResult["assertionResults"], &assertions); err != nil {
+			continue
+		}
+		kept := make([]json.RawMessage, 0, len(assertions))
+		for _, raw := range assertions {
+			var assertion struct {
+				Status   string          `json:"status"`
+				Location *vitestLocation `json:"location"`
+			}
+			if err := json.Unmarshal(raw, &assertion); err != nil {
+				return fmt.Errorf("failed to parse assertion result: %w", err)
+			}
+			requested := assertion.Location != nil && lines[assertion.Location.Line]
+			if !requested && slices.Contains([]string{"skipped", "pending", "todo"}, assertion.Status) {
+				droppedByStatus[assertion.Status]++
+				continue
+			}
+			kept = append(kept, raw)
+		}
+		if testResult["assertionResults"], err = json.Marshal(kept); err != nil {
+			return err
+		}
+	}
+	if len(droppedByStatus) == 0 {
+		return nil
+	}
+
+	if report["testResults"], err = json.Marshal(testResults); err != nil {
+		return err
+	}
+	dropped := 0
+	for status, count := range droppedByStatus {
+		dropped += count
+		counter := "numPendingTests"
+		if status == "todo" {
+			counter = "numTodoTests"
+		}
+		if err := adjustReportCount(report, counter, -count); err != nil {
+			return err
+		}
+	}
+	if err := adjustReportCount(report, "numTotalTests", -dropped); err != nil {
+		return err
+	}
+
+	data, err = json.Marshal(report)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(resultPath, data, 0600)
+}
+
+func adjustReportCount(report map[string]json.RawMessage, key string, delta int) error {
+	var count int
+	if err := json.Unmarshal(report[key], &count); err != nil {
+		// Leave a missing or non-numeric count as Vitest wrote it.
+		return nil
+	}
+	encoded, err := json.Marshal(max(count+delta, 0))
+	if err != nil {
+		return err
+	}
+	report[key] = encoded
+	return nil
 }

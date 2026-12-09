@@ -94,7 +94,7 @@ func boundedRequestValue(value string) string {
 
 // createRequestParam generates the parameters needed for a test plan request.
 //
-// For the Rspec, Cucumber, Pytest, and Playwright runners, it fetches test files through the Test Engine API
+// For the Rspec, Cucumber, Pytest, Playwright, and Vitest runners, it fetches test files through the Test Engine API
 // that are slow or contain skipped tests. These files are then split into examples
 // The remaining files are sent as is.
 //
@@ -231,9 +231,12 @@ func buildSelectionParams(strategy string, params map[string]string) *api.Select
 	}
 }
 
-func getExamplesWithPrefix(filePaths []string, testRunner runner.TestRunner) ([]plan.TestCase, error) {
+// getExamplesWithPrefix returns the examples within filePaths, and the
+// filePaths the runner declined to split, which must stay whole files.
+func getExamplesWithPrefix(filePaths []string, testRunner runner.TestRunner) ([]plan.TestCase, []string, error) {
 	prefix := testRunner.LocationPrefix()
 	trimmedPaths := make([]string, len(filePaths))
+	prefixedPaths := make(map[string]string, len(filePaths))
 
 	// runner.GetExamples will call the test runner with the file paths.
 	// Because the test runner expects the file paths without the prefix (it doesn't know about the prefix),
@@ -241,19 +244,29 @@ func getExamplesWithPrefix(filePaths []string, testRunner runner.TestRunner) ([]
 	for i, filePath := range filePaths {
 		path, err := trimFilePathPrefix(filePath, prefix)
 		if err != nil {
-			return nil, fmt.Errorf("trim file path prefix: %w", err)
+			return nil, nil, fmt.Errorf("trim file path prefix: %w", err)
 		}
 		trimmedPaths[i] = path
+		prefixedPaths[path] = filePath
 	}
 
-	discoverer, ok := testRunner.(runner.ExampleDiscoverer)
-	if !ok {
-		return nil, fmt.Errorf("runner %q advertises split by example but does not implement example discovery", testRunner.Name())
+	var examples []plan.TestCase
+	var unsplitFiles []string
+	var err error
+	switch discoverer := testRunner.(type) {
+	case runner.PartialExampleDiscoverer:
+		var unsplitTrimmed []string
+		examples, unsplitTrimmed, err = discoverer.GetExamplesAndUnsplitFiles(trimmedPaths)
+		for _, path := range unsplitTrimmed {
+			unsplitFiles = append(unsplitFiles, prefixedPaths[path])
+		}
+	case runner.ExampleDiscoverer:
+		examples, err = discoverer.GetExamples(trimmedPaths)
+	default:
+		return nil, nil, fmt.Errorf("runner %q advertises split by example but does not implement example discovery", testRunner.Name())
 	}
-
-	examples, err := discoverer.GetExamples(trimmedPaths)
 	if err != nil {
-		return nil, fmt.Errorf("get examples: %w", err)
+		return nil, nil, fmt.Errorf("get examples: %w", err)
 	}
 
 	// After getting the examples from the runner, we need to re-apply the prefix to the example paths
@@ -266,7 +279,7 @@ func getExamplesWithPrefix(filePaths []string, testRunner runner.TestRunner) ([]
 		}
 	}
 
-	return examples, nil
+	return examples, unsplitFiles, nil
 }
 
 // expandAllTargets splits every target into examples to support tag filtering.
@@ -277,16 +290,22 @@ func expandAllTargets(targets []requestTarget, runner runner.TestRunner) (api.Te
 		filePaths = append(filePaths, target.file.Path)
 	}
 
-	examples, err := getExamplesWithPrefix(filePaths, runner)
+	examples, unsplitFiles, err := getExamplesWithPrefix(filePaths, runner)
 	if err != nil {
 		return api.TestPlanParamsTest{}, err
 	}
 
 	debug.Printf("Got %d examples from all files", len(examples))
 
-	return api.TestPlanParamsTest{
+	params := api.TestPlanParamsTest{
 		Examples: exampleParamsFromTestCases(examples),
-	}, nil
+	}
+	for _, target := range targets {
+		if slices.Contains(unsplitFiles, target.file.Path) {
+			params.Selectors = append(params.Selectors, api.TestPlanParamsSelector{Value: target.value})
+		}
+	}
+	return params, nil
 }
 
 // filterAndExpandTargets filters targets through the Test Engine API, expands filtered targets
@@ -348,9 +367,14 @@ func filterAndExpandFiles(ctx context.Context, cfg *config.Config, client api.Cl
 	// The filtered files returned by the API include the location prefix in their paths,
 	// so we should trim the prefix before passing the file paths to the runner to get the examples,
 	// then re-apply the prefix to the example paths collected by the runner.
-	examples, err := getExamplesWithPrefix(filteredFilesPath, runner)
+	examples, unsplitFiles, err := getExamplesWithPrefix(filteredFilesPath, runner)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	// A filtered file that the runner declined to split stays in the request as a whole file.
+	for _, file := range unsplitFiles {
+		delete(filteredFilesMap, file)
 	}
 
 	debug.Printf("Got %d examples within the filtered %s", len(examples), label)

@@ -1019,10 +1019,91 @@ func (m mismatchedExampleRunner) SupportedFeatures() runner.SupportedFeatures {
 }
 
 func TestGetExamplesWithPrefix_RequiresExampleDiscoverer(t *testing.T) {
-	_, err := getExamplesWithPrefix([]string{"example.spec.js"}, mismatchedExampleRunner{})
+	_, _, err := getExamplesWithPrefix([]string{"example.spec.js"}, mismatchedExampleRunner{})
 	want := `runner "Jest" advertises split by example but does not implement example discovery`
 	if err == nil || err.Error() != want {
 		t.Errorf("getExamplesWithPrefix() error = %v, want %q", err, want)
+	}
+}
+
+type partialExampleTestRunner struct {
+	metadataTestRunner
+	unsplitFiles []string
+}
+
+func (r partialExampleTestRunner) GetExamplesAndUnsplitFiles(files []string) ([]plan.TestCase, []string, error) {
+	examples, err := r.GetExamples(files)
+	return examples, r.unsplitFiles, err
+}
+
+func TestFilterAndExpandTargets_UnsplitFilesStayWhole(t *testing.T) {
+	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"tests":[
+			{"path":"project/split.test.ts","reason":"slow file"},
+			{"path":"project/top_level.test.ts","reason":"slow file"}
+		]}`)
+	}))
+	defer svr.Close()
+
+	client := api.NewClient(api.ClientConfig{ServerBaseURL: svr.URL})
+	targets := newRequestTargets([]string{"fast.test.ts", "split.test.ts", "top_level.test.ts"}, "project")
+	var exampleFiles []string
+	testRunner := partialExampleTestRunner{
+		metadataTestRunner: metadataTestRunner{
+			name:           "vitest",
+			locationPrefix: "project",
+			exampleFiles:   &exampleFiles,
+			examples: []plan.TestCase{
+				{Format: plan.TestCaseFormatExample, Path: "split.test.ts:4", Scope: "suite", Name: "works"},
+			},
+		},
+		unsplitFiles: []string{"top_level.test.ts"},
+	}
+
+	got, err := filterAndExpandTargets(context.Background(), &config.Config{}, *client, targets, testRunner)
+	if err != nil {
+		t.Fatalf("filterAndExpandTargets() error = %v", err)
+	}
+
+	want := api.TestPlanParamsTest{
+		Selectors: []api.TestPlanParamsSelector{{Value: "fast.test.ts"}, {Value: "top_level.test.ts"}},
+		Examples: []api.TestPlanExample{
+			{Format: plan.TestCaseFormatExample, Path: "project/split.test.ts:4", Scope: "suite", Name: "works"},
+		},
+	}
+	if diff := cmp.Diff(got, want); diff != "" {
+		t.Errorf("filterAndExpandTargets() diff (-got +want):\n%s", diff)
+	}
+	if diff := cmp.Diff(exampleFiles, []string{"split.test.ts", "top_level.test.ts"}); diff != "" {
+		t.Errorf("GetExamplesAndUnsplitFiles() files diff (-got +want):\n%s", diff)
+	}
+}
+
+func TestExpandAllTargets_UnsplitFilesStayWhole(t *testing.T) {
+	targets := newRequestTargets([]string{"split.test.ts", "top_level.test.ts"}, "")
+	testRunner := partialExampleTestRunner{
+		metadataTestRunner: metadataTestRunner{
+			name: "vitest",
+			examples: []plan.TestCase{
+				{Format: plan.TestCaseFormatExample, Path: "split.test.ts:4", Scope: "suite", Name: "works"},
+			},
+		},
+		unsplitFiles: []string{"top_level.test.ts"},
+	}
+
+	got, err := expandAllTargets(targets, testRunner)
+	if err != nil {
+		t.Fatalf("expandAllTargets() error = %v", err)
+	}
+
+	want := api.TestPlanParamsTest{
+		Selectors: []api.TestPlanParamsSelector{{Value: "top_level.test.ts"}},
+		Examples: []api.TestPlanExample{
+			{Format: plan.TestCaseFormatExample, Path: "split.test.ts:4", Scope: "suite", Name: "works"},
+		},
+	}
+	if diff := cmp.Diff(got, want); diff != "" {
+		t.Errorf("expandAllTargets() diff (-got +want):\n%s", diff)
 	}
 }
 

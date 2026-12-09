@@ -25,6 +25,13 @@ type ExampleDiscoverer interface {
 	GetExamples(files []string) ([]plan.TestCase, error)
 }
 
+// PartialExampleDiscoverer can decline to split some files, which must then
+// run whole so they don't drop out of the test plan.
+type PartialExampleDiscoverer interface {
+	ExampleDiscoverer
+	GetExamplesAndUnsplitFiles(files []string) (examples []plan.TestCase, unsplitFiles []string, err error)
+}
+
 type TestRunnerWithTargetDiscovery interface {
 	TestRunner
 	TestTargetDiscoverer
@@ -45,4 +52,7 @@ var (
 	_ ExampleDiscoverer = (*Playwright)(nil)
 	_ ExampleDiscoverer = (*Pytest)(nil)
 	_ ExampleDiscoverer = (*Rspec)(nil)
+	_ ExampleDiscoverer = (*Vitest)(nil)
+
+	_ PartialExampleDiscoverer = (*Vitest)(nil)
 )

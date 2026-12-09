@@ -56,6 +56,36 @@ Vitest uses [selector-based test splitting](../README.md#selector-based-test-spl
 > [!NOTE]
 > If you upload results with the [JavaScript test collector](https://buildkite.com/docs/test-engine/test-collection/javascript-collectors), we recommend updating to `buildkite-test-collector` v1.10.0 or later so selectors are attributed directly. Older versions can still upload results, and Test Engine [attempts to match selectors using the file path](../README.md#how-selectors-are-matched). If no history matches, Test Engine uses default duration estimates and bktec prints a warning. Updating matters most if you use a [location prefix](#location-prefix), since the fallback only handles the prefix on a best-effort basis.
 
+## Split slow files by individual test example
+
+By default, bktec splits your test suite by file. To split slow files into individual tests across workers, enable:
+
+```sh
+export BUILDKITE_TEST_ENGINE_SPLIT_BY_EXAMPLE=true
+```
+
+This requires Vitest 3 or later. bktec lists the tests in each slow file with `vitest list`, built from your test command, and runs each test by its location, such as `src/cart.test.ts:42`.
+
+To list the tests, bktec runs Vitest twice while planning: `vitest list`, then a `vitest run` that matches no test names. Both import the slow files and run your config and `globalSetup`, but no tests or hooks.
+
+Some tests and files cannot be split further:
+
+- Tests that share a line, such as the rows of a `test.each` or tests created in a loop, always run together, and Test Engine estimates their duration from the first of them.
+- A test on the same line as its `describe` runs the whole `describe`.
+- These files run whole:
+  - files with a test outside any `describe` block, or inside a `describe` with a blank title
+  - files with only skipped tests
+  - files where a skipped test shares a line with another test, such as `it.skipIf` in a loop, because running that line would run the skipped test too
+  - files with tests registered by an imported module
+  - files whose path is part of another test file's path, such as `a.test.ts` and `pkg/a.test.ts`, because Vitest matches file filters by substring. bktec checks this conservatively, so some files that could be split run whole.
+- If bktec can't list the tests, for example because a file fails to collect or the test command doesn't run `vitest`, it prints a warning and runs the slow files whole.
+
+Skipped and todo tests (`it.skip`, `it.todo`, `describe.skip`) in a split file aren't reported, because no worker runs that file whole.
+
+Split by example only removes the tests a worker didn't run from the results that bktec uploads. If you also upload results with the [JavaScript test collector](https://buildkite.com/docs/test-engine/test-collection/javascript-collectors), each worker reports the tests it didn't run as skipped, so upload results with bktec (`BUILDKITE_TEST_ENGINE_UPLOAD_RESULTS=true`) instead.
+
+A custom test command must run `vitest` (for example `npx vitest run` or `yarn vitest run`) and keep the JSON reporter options, so bktec can list the tests and read their results.
+
 ## Automatically retry failed tests
 You can configure bktec to automatically retry failed tests using the `BUILDKITE_TEST_ENGINE_RETRY_COUNT` environment variable. When this variable is set to a number greater than `0`, bktec will retry each failed test up to the specified number of times, using the following command:
 
