@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- Support [splitting slow files by individual test example](./docs/vitest.md#split-slow-files-by-individual-test-example) for Vitest. Requires Vitest 3 or later.
 
 ## 3.8.0 - 2026-12-08
 - Raise the largest batch report a persistent runner can submit from 64 MiB to 128 MiB, and make it configurable with `--runner-max-result-mib`. A larger report now errors with its batch ID, size, and the limit, instead of a broken pipe.

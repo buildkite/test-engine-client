@@ -56,6 +56,24 @@ Vitest uses [selector-based test splitting](../README.md#selector-based-test-spl
 > [!NOTE]
 > If you upload results with the [JavaScript test collector](https://buildkite.com/docs/test-engine/test-collection/javascript-collectors), we recommend updating to `buildkite-test-collector` v1.10.0 or later so selectors are attributed directly. Older versions can still upload results, and Test Engine [attempts to match selectors using the file path](../README.md#how-selectors-are-matched). If no history matches, Test Engine uses default duration estimates and bktec prints a warning. Updating matters most if you use a [location prefix](#location-prefix), since the fallback only handles the prefix on a best-effort basis.
 
+## Split slow files by individual test example
+
+By default, bktec splits your test suite by file. To split slow files into individual tests across workers, enable:
+
+```sh
+export BUILDKITE_TEST_ENGINE_SPLIT_BY_EXAMPLE=true
+```
+
+This requires Vitest 3 or later. bktec lists the tests in each slow file with `vitest list`, built from your test command, and runs each test by its location, such as `src/cart.test.ts:42`.
+
+Some tests and files cannot be split further:
+
+- Tests that share a line, such as the rows of a `test.each` or tests created in a loop, always run together, and Test Engine estimates their duration from the first of them.
+- Files with a test outside any `describe` block, or with only skipped tests, run as whole files.
+- If a slow file fails to collect, `vitest list` fails and bktec stops with its error.
+
+A custom test command must still contain `vitest`, `{{testExamples}}` and the JSON reporter options, so bktec can list the tests and read their results.
+
 ## Automatically retry failed tests
 You can configure bktec to automatically retry failed tests using the `BUILDKITE_TEST_ENGINE_RETRY_COUNT` environment variable. When this variable is set to a number greater than `0`, bktec will retry each failed test up to the specified number of times, using the following command:
 
