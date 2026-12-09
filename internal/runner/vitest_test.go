@@ -72,6 +72,7 @@ func TestVitestDiscoverTestTargets(t *testing.T) {
 		"skipped.spec.js",
 		"spells/expelliarmus.spec.js",
 		"split/failing_each.spec.ts",
+		"split/loop_skip.spec.ts",
 		"split/only_skipped.spec.ts",
 		"split/shapes.spec.ts",
 		"split/top_level.spec.ts",
@@ -474,7 +475,7 @@ func TestVitestGetExamplesAndUnsplitFiles(t *testing.T) {
 	changeCwd(t, "./testdata/vitest")
 
 	vitest := NewVitest(RunnerConfig{})
-	files := []string{"./split/shapes.spec.ts", "split/top_level.spec.ts", "split/only_skipped.spec.ts"}
+	files := []string{"./split/shapes.spec.ts", "split/top_level.spec.ts", "split/only_skipped.spec.ts", "split/loop_skip.spec.ts"}
 	examples, unsplitFiles, err := vitest.GetExamplesAndUnsplitFiles(files)
 	if err != nil {
 		t.Fatalf("Vitest.GetExamplesAndUnsplitFiles(%v) error = %v", files, err)
@@ -494,7 +495,7 @@ func TestVitestGetExamplesAndUnsplitFiles(t *testing.T) {
 		t.Errorf("Vitest.GetExamplesAndUnsplitFiles(%v) examples diff (-got +want):\n%s", files, diff)
 	}
 
-	wantUnsplit := []string{"split/top_level.spec.ts", "split/only_skipped.spec.ts"}
+	wantUnsplit := []string{"split/top_level.spec.ts", "split/only_skipped.spec.ts", "split/loop_skip.spec.ts"}
 	if diff := cmp.Diff(unsplitFiles, wantUnsplit); diff != "" {
 		t.Errorf("Vitest.GetExamplesAndUnsplitFiles(%v) unsplit files diff (-got +want):\n%s", files, diff)
 	}
@@ -511,6 +512,24 @@ func fakeVitest(t *testing.T, script string) string {
 	return path + " run {{testExamples}} --outputFile {{resultPath}}"
 }
 
+func captureOutput(t *testing.T, fn func()) (stdout, stderr string) {
+	t.Helper()
+	dir := t.TempDir()
+	outFile, err := os.Create(filepath.Join(dir, "stdout"))
+	require.NoError(t, err)
+	errFile, err := os.Create(filepath.Join(dir, "stderr"))
+	require.NoError(t, err)
+	origOut, origErr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = outFile, errFile
+	defer func() { os.Stdout, os.Stderr = origOut, origErr }()
+	fn()
+	outData, err := os.ReadFile(outFile.Name())
+	require.NoError(t, err)
+	errData, err := os.ReadFile(errFile.Name())
+	require.NoError(t, err)
+	return string(outData), string(errData)
+}
+
 func TestVitestGetExamples_ListFailureRunsFilesWhole(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -520,6 +539,13 @@ func TestVitestGetExamples_ListFailureRunsFilesWhole(t *testing.T) {
 		{name: "list exits with an error", script: "echo 'Error: broken on import'; exit 1", wantErr: "broken on import"},
 		{name: "list writes no test list", script: "echo 'collection failed'", wantErr: "vitest list wrote no test list"},
 		{name: "no vitest in the test command", wantErr: "couldn't find vitest in test command"},
+		{
+			name: "collection pass fails",
+			script: `if [ "$1" = run ]; then echo 'Error: globalSetup failed'; exit 1; fi
+for arg in "$@"; do case "$arg" in --json=*) json="${arg#--json=}" ;; esac; done
+printf '[{"name":"suite > works","file":"%s/a.test.ts","location":{"line":3}}]' "$(pwd -P)" > "$json"`,
+			wantErr: "globalSetup failed",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testCommand := "yarn test {{testExamples}}"
@@ -532,25 +558,36 @@ func TestVitestGetExamples_ListFailureRunsFilesWhole(t *testing.T) {
 			_, _, err := vitest.listExamples(files)
 			require.ErrorContains(t, err, tc.wantErr)
 
-			examples, unsplit, err := vitest.GetExamplesAndUnsplitFiles(files)
-			require.NoError(t, err)
-			require.Empty(t, examples)
-			require.Equal(t, files, unsplit)
+			// Planning output on stdout can be a pipeline upload, so the warning must stay off it.
+			stdout, stderr := captureOutput(t, func() {
+				examples, unsplit, err := vitest.GetExamplesAndUnsplitFiles(files)
+				require.NoError(t, err)
+				require.Empty(t, examples)
+				require.Equal(t, files, unsplit)
+			})
+			require.Empty(t, stdout)
+			require.Contains(t, stderr, "running slow Vitest files whole (2)")
 		})
 	}
 }
 
 func TestVitestGetExamples_RetriesWithoutStaticParseOption(t *testing.T) {
 	argsLog := filepath.Join(t.TempDir(), "args.log")
-	// Mimics Vitest 3, which rejects --no-static-parse, then lists normally.
+	// Mimics Vitest 3, which rejects --no-static-parse, then lists and collects normally.
 	script := fmt.Sprintf(`echo "$@" >> %q
 for arg in "$@"; do
   case "$arg" in
     --no-static-parse) echo 'CACError: Unknown option `+"`--staticParse`"+`' >&2; exit 1 ;;
     --json=*) json="${arg#--json=}" ;;
   esac
+  [ "$prev" = --outputFile ] && report="$arg"
+  prev="$arg"
 done
-printf '[{"name":"suite > works","file":"%%s/a.test.ts","location":{"line":3}}]' "$(pwd -P)" > "$json"`, argsLog)
+if [ "$1" = run ]; then
+  printf '{"testResults":[{"name":"%%s/a.test.ts","assertionResults":[{"location":{"line":3}}]}]}' "$(pwd -P)" > "$report"
+else
+  printf '[{"name":"suite > works","file":"%%s/a.test.ts","location":{"line":3}}]' "$(pwd -P)" > "$json"
+fi`, argsLog)
 	vitest := NewVitest(RunnerConfig{TestCommand: fakeVitest(t, script)})
 
 	examples, unsplit, err := vitest.listExamples([]string{"a.test.ts"})
@@ -561,9 +598,10 @@ printf '[{"name":"suite > works","file":"%%s/a.test.ts","location":{"line":3}}]'
 	data, err := os.ReadFile(argsLog)
 	require.NoError(t, err)
 	calls := strings.Split(strings.TrimSpace(string(data)), "\n")
-	require.Len(t, calls, 2)
+	require.Len(t, calls, 3)
 	require.Contains(t, calls[0], "--no-static-parse")
 	require.NotContains(t, calls[1], "--no-static-parse")
+	require.Contains(t, calls[2], "--testNamePattern=a^")
 }
 
 func TestVitestGetExamplesAndUnsplitFiles_SymlinkedCheckout(t *testing.T) {
@@ -609,12 +647,13 @@ func TestExamplesFromVitestList(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name        string
-		files       []string
-		entries     []vitestListEntry
-		wantExample []plan.TestCase
-		wantUnsplit []string
-		wantErr     string
+		name         string
+		files        []string
+		entries      []vitestListEntry
+		testsPerLine map[string]int
+		wantExample  []plan.TestCase
+		wantUnsplit  []string
+		wantErr      string
 	}{
 		{
 			name:  "maps titles to scope and name",
@@ -706,6 +745,29 @@ func TestExamplesFromVitestList(t *testing.T) {
 			wantUnsplit: []string{"shared.test.ts"},
 		},
 		{
+			name:  "keeps a file whole when a skipped test shares a listed line",
+			files: []string{"loop.test.ts", "a.test.ts"},
+			entries: []vitestListEntry{
+				{Name: "loop > case 1", File: abs("loop.test.ts"), Location: at(4)},
+				{Name: "loop > case 2", File: abs("loop.test.ts"), Location: at(4)},
+				{Name: "suite > works", File: abs("a.test.ts"), Location: at(3)},
+			},
+			testsPerLine: map[string]int{"loop.test.ts:4": 3, "a.test.ts:3": 1},
+			wantExample:  []plan.TestCase{example("a.test.ts:3", "suite", "works")},
+			wantUnsplit:  []string{"loop.test.ts"},
+		},
+		{
+			name:  "keeps a file whole when its path matches below a project root",
+			files: []string{"packages/app/utils.test.ts", "a.test.ts"},
+			entries: []vitestListEntry{
+				{Name: "suite > works", File: abs("packages/app/utils.test.ts"), Location: at(3)},
+				{Name: "suite > works", File: abs("packages/app/src/date-utils.test.ts"), Location: at(3)},
+				{Name: "suite > works", File: abs("a.test.ts"), Location: at(3)},
+			},
+			wantExample: []plan.TestCase{example("a.test.ts:3", "suite", "works")},
+			wantUnsplit: []string{"packages/app/utils.test.ts"},
+		},
+		{
 			name:    "requires locations",
 			files:   []string{"a.test.ts"},
 			entries: []vitestListEntry{{Name: "suite > works", File: abs("a.test.ts")}},
@@ -713,7 +775,7 @@ func TestExamplesFromVitestList(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			examples, unsplit, err := examplesFromVitestList(tc.entries, tc.files)
+			examples, unsplit, err := examplesFromVitestList(tc.entries, tc.files, tc.testsPerLine)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				return
@@ -894,7 +956,7 @@ func TestVitestRun_RetriesFailedExampleByLine(t *testing.T) {
 }
 
 func TestDropUnselectedSkippedResults(t *testing.T) {
-	workDir, err := os.Getwd()
+	workDir, err := realWorkDir()
 	if err != nil {
 		t.Fatal(err)
 	}

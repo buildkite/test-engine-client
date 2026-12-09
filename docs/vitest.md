@@ -66,14 +66,18 @@ export BUILDKITE_TEST_ENGINE_SPLIT_BY_EXAMPLE=true
 
 This requires Vitest 3 or later. bktec lists the tests in each slow file with `vitest list`, built from your test command, and runs each test by its location, such as `src/cart.test.ts:42`.
 
+To list the tests, bktec runs Vitest twice while planning: `vitest list`, then a `vitest run` that matches no test names. Both import the slow files and run your config and `globalSetup`, but no tests or hooks.
+
 Some tests and files cannot be split further:
 
 - Tests that share a line, such as the rows of a `test.each` or tests created in a loop, always run together, and Test Engine estimates their duration from the first of them.
+- A test on the same line as its `describe` runs the whole `describe`.
 - These files run whole:
   - files with a test outside any `describe` block, or inside a `describe` with a blank title
   - files with only skipped tests
+  - files where a skipped test shares a line with another test, such as `it.skipIf` in a loop, because running that line would run the skipped test too
   - files with tests registered by an imported module
-  - files whose path is part of another test file's path, such as `a.test.ts` and `pkg/a.test.ts`, because Vitest matches file filters by substring
+  - files whose path is part of another test file's path, such as `a.test.ts` and `pkg/a.test.ts`, because Vitest matches file filters by substring. bktec checks this conservatively, so some files that could be split run whole.
 - If bktec can't list the tests, for example because a file fails to collect or the test command doesn't run `vitest`, it prints a warning and runs the slow files whole.
 
 Skipped and todo tests (`it.skip`, `it.todo`, `describe.skip`) in a split file aren't reported, because no worker runs that file whole.
