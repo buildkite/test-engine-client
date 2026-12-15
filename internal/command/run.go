@@ -20,6 +20,7 @@ import (
 	"github.com/buildkite/test-engine-client/v3/internal/git"
 	"github.com/buildkite/test-engine-client/v3/internal/otlprelay"
 	"github.com/buildkite/test-engine-client/v3/internal/plan"
+	"github.com/buildkite/test-engine-client/v3/internal/programstatus"
 	"github.com/buildkite/test-engine-client/v3/internal/runner"
 	"github.com/buildkite/test-engine-client/v3/internal/version"
 	"github.com/olekukonko/tablewriter"
@@ -51,7 +52,7 @@ func Run(ctx context.Context, cfg *config.Config, testListFilename string) error
 
 	testRunner, err := runner.DetectRunner(cfg)
 	if err != nil {
-		return fmt.Errorf("unsupported value for BUILDKITE_TEST_ENGINE_TEST_RUNNER: %w", err)
+		return err
 	}
 
 	testTargets, err := getTestTargets(cfg, testRunner, testListFilename)
@@ -103,6 +104,9 @@ func Run(ctx context.Context, cfg *config.Config, testListFilename string) error
 	}
 
 	// execute tests
+	programstatus.Working("Running tests")
+	// Read before running: retries replace the node's tests with the failed ones.
+	assignedTests := len(thisNodeTask.Tests) > 0
 	var timeline []api.Timeline
 	failOnNoTests := cfg.FailOnNoTests != nil && *cfg.FailOnNoTests
 	runResult, runErr := runTestsWithRetry(ctx, apiClient, cfg, testRunner, &thisNodeTask.Tests, cfg.MaxRetries, testPlan.MutedTests, &timeline, cfg.RetryForMutedTest, failOnNoTests)
@@ -124,6 +128,17 @@ func Run(ctx context.Context, cfg *config.Config, testListFilename string) error
 		sendMetadata(ctx, apiClient, cfg, timeline, runResult.Statistics())
 	}
 
+	err = runOutcome(testRunner.Name(), runResult, runErr)
+	statusMsg := runStatusMessage(runResult, err)
+	if !assignedTests && err == nil {
+		statusMsg = "No tests to run"
+	}
+	programstatus.Finish(err, statusMsg)
+	return err
+}
+
+// runOutcome returns the error bktec run exits with after running the tests.
+func runOutcome(runnerName string, runResult runner.RunResult, runErr error) error {
 	if exitError := new(exec.ExitError); errors.As(runErr, &exitError) {
 		// We can't definitively confirm the non-zero exit was caused by muted test failures,
 		// since runners like rspec or jest can exit with code 1 for non-test-failure reasons too.
@@ -132,7 +147,7 @@ func Run(ctx context.Context, cfg *config.Config, testListFilename string) error
 		if exitError.ExitCode() == 1 && runResult.OnlyMutedFailures() {
 			return nil
 		}
-		return fmt.Errorf("%s exited with error: %w", testRunner.Name(), runErr)
+		return fmt.Errorf("%s exited with error: %w", runnerName, runErr)
 	}
 
 	if runErr == nil && len(runResult.NotRunTests()) > 0 {
@@ -140,6 +155,44 @@ func Run(ctx context.Context, cfg *config.Config, testListFilename string) error
 	}
 
 	return runErr
+}
+
+// runStatusMessage summarises a finished run for its program status record,
+// such as "3 failed, 1 test file errored, 120 passed, 2 passed on retry".
+// It returns "" when err isn't explained by the results, such as a runner
+// exiting non-zero after every test passed, so the status reports err instead.
+func runStatusMessage(runResult runner.RunResult, err error) string {
+	if runErr := runResult.Error(); err != nil && runErr != nil && len(runResult.ErroredFiles()) == 0 {
+		// The runner failed outside of the tests.
+		return runErr.Error()
+	}
+	stats := runResult.Statistics()
+	var problems, others []string
+	count := func(parts *[]string, n int, format string) {
+		if n > 0 {
+			*parts = append(*parts, fmt.Sprintf(format, n))
+		}
+	}
+	count(&problems, stats.Failed, "%d failed")
+	if n := len(runResult.ErroredFiles()); n == 1 {
+		problems = append(problems, "1 test file errored")
+	} else {
+		count(&problems, n, "%d test files errored")
+	}
+	count(&problems, stats.NotRun, "%d failed to run")
+	if err != nil && len(problems) == 0 {
+		return ""
+	}
+	count(&others, stats.PassedOnFirstRun, "%d passed")
+	count(&others, stats.PassedOnRetry, "%d passed on retry")
+	count(&others, stats.MutedPassed, "%d muted passed")
+	count(&others, stats.MutedFailed, "%d muted failed")
+	count(&others, stats.Skipped, "%d skipped")
+	if summary := append(problems, others...); len(summary) > 0 {
+		return strings.Join(summary, ", ")
+	}
+	// Some runners, such as Cypress, don't report results per test.
+	return "Tests passed"
 }
 
 func startOTLPRelay(cfg *config.Config) (*otlprelay.Relay, error) {
@@ -574,6 +627,7 @@ func runTestsWithRetry(ctx context.Context, apiClient *api.Client, cfg *config.C
 			})
 		} else {
 			fmt.Printf("+++ Buildkite Test Engine Client: ♻️ Attempt %d of %d to retry failing tests\n", attemptCount, maxRetries)
+			programstatus.Working(fmt.Sprintf("Retrying %d failed tests (attempt %d of %d)", len(*testsCases), attemptCount, maxRetries))
 			*timeline = append(*timeline, api.Timeline{
 				Event:     fmt.Sprintf("retry_%d_start", attemptCount),
 				Timestamp: createTimestamp(),
@@ -637,6 +691,12 @@ func runTestsWithRetry(ctx context.Context, apiClient *api.Client, cfg *config.C
 
 func logSignalAndExit(name string, signal syscall.Signal) {
 	fmt.Printf("Buildkite Test Engine Client: %s was terminated with signal: %v\n", name, signal)
+	// SIGINT and SIGTERM stop a run, like interrupting pool run's runner.
+	if signal == syscall.SIGINT || signal == syscall.SIGTERM {
+		programstatus.Interrupted()
+	} else {
+		programstatus.Finish(fmt.Errorf("%s was terminated with signal: %v", name, signal), "")
+	}
 
 	// Exit with 128 + signal number, the standard convention.
 	exitCode := 128 + int(signal)

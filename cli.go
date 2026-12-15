@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/buildkite/test-engine-client/v3/internal/config"
 	"github.com/urfave/cli/v3"
 )
 
@@ -790,9 +791,14 @@ var schedulerBaseURLFlag = &cli.StringFlag{
 	Sources: cli.EnvVars("BUILDKITE_TEST_SCHEDULER_BASE_URL"), Destination: &cfg.SchedulerBaseURL,
 }
 
+var runnerCountFlag = &cli.IntFlag{
+	Name: "runner-count", Value: 1, Usage: "Start `N` persistent pytest runners in each pool run job, each running its own leases, such as one per CPU; pool plan sizes jobs for them",
+	Sources: cli.EnvVars("BUILDKITE_TEST_ENGINE_RUNNER_COUNT"), Destination: &cfg.RunnerCount,
+}
+
 func poolPlanCommandFlags() []cli.Flag {
 	flags := []cli.Flag{
-		filesFlag, tagFiltersFlag, accessTokenFlag, maxParallelismFlag, targetTimeFlag, poolLeaseCostFlag, poolLeaseDurationFlag, poolLeaseMaxAttemptsFlag, poolRetryCountFlag,
+		filesFlag, tagFiltersFlag, accessTokenFlag, maxParallelismFlag, targetTimeFlag, runnerCountFlag, poolLeaseCostFlag, poolLeaseDurationFlag, poolLeaseMaxAttemptsFlag, poolRetryCountFlag,
 		poolIDFlag,
 		&cli.StringFlag{
 			Name: "pool-key", Usage: "Pool key within this build (defaults to BUILDKITE_STEP_ID)",
@@ -821,7 +827,12 @@ var localRetryCountFlag = &cli.IntFlag{
 // omit the planning options, because only pool plan creates pools. Test
 // discovery options remain for the local fallback split.
 func poolWorkerCommandFlags() []cli.Flag {
-	flags := []cli.Flag{filesFlag, accessTokenFlag, poolIDFlag, poolFallbackFlag}
+	flags := []cli.Flag{filesFlag, accessTokenFlag, poolIDFlag, poolFallbackFlag,
+		&cli.IntFlag{
+			Name: "pool-lease-ttl-seconds", Value: config.DefaultPoolLeaseTTLSeconds, Usage: "Seconds before a lease expires without a heartbeat (1–600)",
+			Sources: cli.EnvVars("BUILDKITE_TEST_ENGINE_POOL_LEASE_TTL_SECONDS"), Destination: &cfg.PoolLeaseTTLSeconds,
+		},
+	}
 	flags = append(flags, buildEnvironmentFlags...)
 	// Only used to split tests locally when Test Scheduler is unavailable.
 	flags = append(flags, parallelismFlag)
@@ -837,6 +848,7 @@ func poolExecCommandFlags() []cli.Flag {
 		&cli.DurationFlag{Name: "runner-startup-timeout", Value: time.Minute, Usage: "Persistent runner handshake timeout (Go duration, e.g. 1m)"},
 		&cli.DurationFlag{Name: "runner-batch-timeout", Value: 10 * time.Minute, Usage: "Persistent runner batch timeout including report submission"},
 		&cli.DurationFlag{Name: "runner-shutdown-timeout", Value: 90 * time.Second, Usage: "Runner exit and collector flush grace period"},
+		freshFlag(runnerCountFlag),
 		&cli.IntFlag{Name: "runner-max-result-mib", Value: 128, Usage: "Largest batch result in MiB the persistent runner may submit; bktest holds it in memory while parsing it", Sources: cli.EnvVars("BUILDKITE_TEST_ENGINE_RUNNER_MAX_RESULT_MIB")},
 	)
 }
@@ -868,7 +880,7 @@ var poolCommand = &cli.Command{
 	Usage: "Run tests using Test Scheduler pools",
 	Commands: []*cli.Command{{
 		Name: "plan", Usage: "Create or reuse a pool for pool run workers, waiting for recommended parallelism when dynamic sizing is requested",
-		Action: poolPlan, DisableSliceFlagSeparator: true,
+		Action: reportStatus("Planning test pool", poolPlan), DisableSliceFlagSeparator: true,
 		Flags: poolPlanCommandFlags(),
 		MutuallyExclusiveFlags: []cli.MutuallyExclusiveFlags{{
 			Required: true, Category: "PLAN OUTPUT",
@@ -884,7 +896,7 @@ var poolCommand = &cli.Command{
 		Name:                      "run",
 		Usage:                     "Run tests from the pool that pool plan created (--pool-id), in one persistent runner given after --, or else with a new test command per lease",
 		ArgsUsage:                 "[-- <persistent-runner> [arguments...]]",
-		Action:                    poolRun,
+		Action:                    reportStatus("Planning tests", poolRun),
 		DisableSliceFlagSeparator: true,
 		Flags:                     poolRunCommandFlags(),
 	}, {
@@ -892,14 +904,14 @@ var poolCommand = &cli.Command{
 		Usage:                     "Deprecated: use pool run -- <persistent-runner>",
 		ArgsUsage:                 "-- <persistent-runner> [arguments...]",
 		Hidden:                    true,
-		Action:                    deprecatedPoolCommand(poolExec),
+		Action:                    reportStatus("Planning tests", deprecatedPoolCommand(poolExec)),
 		DisableSliceFlagSeparator: true,
 		Flags:                     poolExecCommandFlags(),
 	}, {
 		Name:                      "consume",
 		Usage:                     "Deprecated: use pool run",
 		Hidden:                    true,
-		Action:                    deprecatedPoolCommand(poolConsume),
+		Action:                    reportStatus("Planning tests", deprecatedPoolCommand(poolConsume)),
 		DisableSliceFlagSeparator: true,
 		Flags:                     poolConsumeCommandFlags(),
 	}},
@@ -908,20 +920,25 @@ var poolCommand = &cli.Command{
 var cliCommand = &cli.Command{
 	Name:  "bktest",
 	Usage: "Buildkite Test Engine Client",
+	// cli.Exit errors exit from inside Run, so report them here.
+	ExitErrHandler: func(_ context.Context, _ *cli.Command, err error) {
+		finishStatus(err)
+		cli.HandleExitCoder(err)
+	},
 	Flags: []cli.Flag{versionFlag, debugFlag},
 	Commands: []*cli.Command{
 		poolCommand,
 		{
 			Name:                      "run",
 			Usage:                     "Run tests",
-			Action:                    run,
+			Action:                    reportStatus("Planning tests", run),
 			DisableSliceFlagSeparator: true,
 			Flags:                     runCommandFlags(),
 		},
 		{
 			Name:                      "plan",
 			Usage:                     "Generate test plan without running tests",
-			Action:                    plan,
+			Action:                    reportStatus("Planning tests", plan),
 			DisableSliceFlagSeparator: true,
 			Flags:                     planCommandFlags(),
 			MutuallyExclusiveFlags: []cli.MutuallyExclusiveFlags{

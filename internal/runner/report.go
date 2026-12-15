@@ -43,6 +43,8 @@ func ParseNativeReport(format string, data []byte) (ParsedReport, error) {
 		return parseRSpecBatchReport(data)
 	case "jest-json":
 		return parseJestBatchReport(data)
+	case "vitest-json":
+		return parseVitestBatchReport(data)
 	case "playwright-json":
 		return parsePlaywrightBatchReport(data)
 	case "pytest-json":

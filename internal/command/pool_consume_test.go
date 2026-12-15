@@ -77,6 +77,35 @@ test('renders twice', () => {})`,
 		{attempt("broken", "broken.test.js"), attempt("ok", "ok.test.js")},
 		{attempt("hook", "hook.test.js")},
 	}
+	cfg := config.New()
+	cfg.TestRunner = "jest"
+	cfg.ResultPath = filepath.Join(dir, "jest.json")
+	cfg.TestCommand = jest + " --runTestsByPath {{testExamples}} --json --testLocationInResults --outputFile {{resultPath}}"
+	cfg.RetryCommand = jest + " --runTestsByPath {{testExamples}} --testNamePattern '{{testNamePattern}}' --json --testLocationInResults --outputFile {{resultPath}}"
+	completed, uploads, err := consumeTestLeases(t, cfg, leases, "muted", 1)
+
+	want := map[string][]api.AttemptResult{
+		"lease-1": {{AttemptID: "flaky", Result: "passed"}, {AttemptID: "muted", Result: "passed"}},
+		"lease-2": {{AttemptID: "a", Result: "failed"}, {AttemptID: "b", Result: "failed"}},
+		"lease-3": {{AttemptID: "broken", Result: "errored"}, {AttemptID: "ok", Result: "passed"}},
+		"lease-4": {{AttemptID: "hook", Result: "errored"}},
+	}
+	if !reflect.DeepEqual(completed, want) {
+		t.Errorf("completed=%v, want %v", completed, want)
+	}
+	// Each lease runs once and lease 1 and 2 retry their failed tests once;
+	// bktec uploads the report of every command.
+	if uploads != 6 {
+		t.Errorf("uploads=%d, want 6", uploads)
+	}
+	var coded cli.ExitCoder
+	if err == nil || errors.As(err, &coded) || !strings.Contains(err.Error(), "passed attempts: 3; failed attempts: 2; errored attempts: 2") {
+		t.Fatalf("err=%v, want an internal error counting every attempt", err)
+	}
+}
+
+func consumeTestLeases(t *testing.T, cfg config.Config, leases [][]api.LeaseAttempt, mutedScope string, retries int) (map[string][]api.AttemptResult, int, error) {
+	t.Helper()
 	var mu sync.Mutex
 	acquired, uploads := 0, 0
 	completed := map[string][]api.AttemptResult{}
@@ -87,7 +116,7 @@ test('renders twice', () => {})`,
 		base := "/v2/organizations/org/test-scheduler/pools/existing"
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == base:
-			fmt.Fprint(w, `{"id":"existing","state":"consuming","muted_tests":[{"scope":"muted","name":"fails"}]}`)
+			fmt.Fprintf(w, `{"id":"existing","state":"consuming","muted_tests":[{"scope":%q,"name":"fails"}]}`, mutedScope)
 		case r.Method == http.MethodPost && r.URL.Path == base+"/leases":
 			if acquired == len(leases) {
 				fmt.Fprint(w, `{"lease":null,"pool":{"state":"consumed"}}`)
@@ -124,32 +153,80 @@ test('renders twice', () => {})`,
 	}))
 	defer server.Close()
 
-	cfg := config.New()
-	cfg.PoolID, cfg.OrganizationSlug, cfg.SuiteSlug, cfg.TestRunner = "existing", "org", "suite", "jest"
+	cfg.PoolID, cfg.OrganizationSlug, cfg.SuiteSlug = "existing", "org", "suite"
 	cfg.ServerBaseURL, cfg.UploadBaseURL, cfg.AccessToken, cfg.OIDC = server.URL, server.URL, "header.payload.signature", false
-	cfg.ResultPath = filepath.Join(dir, "jest.json")
 	cfg.UploadResults, cfg.UploadToken = true, "upload-token"
-	cfg.TestCommand = jest + " --runTestsByPath {{testExamples}} --json --testLocationInResults --outputFile {{resultPath}}"
-	cfg.RetryCommand = jest + " --runTestsByPath {{testExamples}} --testNamePattern '{{testNamePattern}}' --json --testLocationInResults --outputFile {{resultPath}}"
-	err = PoolConsume(context.Background(), &cfg, "", 1)
+	err := PoolConsume(t.Context(), &cfg, "", retries)
+	return completed, uploads, err
+}
+
+func TestPoolConsumeVitest(t *testing.T) {
+	vitest, err := filepath.Abs(filepath.Join("..", "runner", "testdata", "node_modules", ".bin", "vitest"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for name, source := range map[string]string{
+		// The nested test fails on its first run only, so the local retry passes
+		// it. Its sibling fails if it runs again, so the retry must match the
+		// failed test's full name exactly, in Vitest 4 and 5.
+		"flaky.test.js": `const fs = require('fs')
+describe('cart', () => describe('coupon', () => {
+  test('applies', () => {
+    if (!fs.existsSync('flaky.ran')) {
+      fs.writeFileSync('flaky.ran', '')
+      throw Error('first run')
+    }
+  })
+  test('applies twice', () => {
+    if (fs.existsSync('sibling.ran')) throw Error('ran again')
+    fs.writeFileSync('sibling.ran', '')
+  })
+}))`,
+		"ok.test.js":      `test('same name', () => {})`,
+		"failed.test.js":  `test('same name', () => { throw Error('failed') })`,
+		"muted.test.js":   `describe('outer', () => describe('inner', () => test('fails', () => { throw Error('muted') })))`,
+		"skipped.test.js": `test.skip('later', () => {})`,
+		"broken.test.js":  `throw Error('load error')`,
+		// A muted failure must not hide an error outside the file's tests.
+		"teardown.test.js": `afterAll(() => { throw Error('afterAll') })
+describe('outer', () => describe('inner', () => test('fails', () => { throw Error('muted') })))`,
+		"unassigned.test.js": `throw Error('outside the lease')`,
+	} {
+		if err := os.WriteFile(name, []byte(source), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attempt := func(id, path string) api.LeaseAttempt {
+		return api.LeaseAttempt{ID: id, SelectorType: "test_plan_test_case_v1", Selector: plan.TestCase{Format: plan.TestCaseFormatSelector, Value: path}}
+	}
+	leases := [][]api.LeaseAttempt{
+		{attempt("flaky", "flaky.test.js"), attempt("muted", "./muted.test.js")},
+		{attempt("ok", "ok.test.js"), attempt("failed", "failed.test.js"), attempt("skipped", "skipped.test.js")},
+		{attempt("broken", "broken.test.js"), attempt("missing", "missing.test.js"), attempt("teardown", "teardown.test.js")},
+	}
+	cfg := config.New()
+	cfg.TestRunner = "vitest"
+	cfg.ResultPath = filepath.Join(dir, "vitest.json")
+	cfg.TestCommand = vitest + " run --globals {{testExamples}} --reporter=json --outputFile {{resultPath}}"
+	cfg.RetryCommand = vitest + " run --globals {{testExamples}} --testNamePattern '{{testNamePattern}}' --reporter=json --outputFile {{resultPath}}"
+	completed, uploads, err := consumeTestLeases(t, cfg, leases, "outer inner", 1)
 
 	want := map[string][]api.AttemptResult{
 		"lease-1": {{AttemptID: "flaky", Result: "passed"}, {AttemptID: "muted", Result: "passed"}},
-		"lease-2": {{AttemptID: "a", Result: "failed"}, {AttemptID: "b", Result: "failed"}},
-		"lease-3": {{AttemptID: "broken", Result: "errored"}, {AttemptID: "ok", Result: "passed"}},
-		"lease-4": {{AttemptID: "hook", Result: "errored"}},
+		"lease-2": {{AttemptID: "ok", Result: "passed"}, {AttemptID: "failed", Result: "failed"}, {AttemptID: "skipped", Result: "passed"}},
+		"lease-3": {{AttemptID: "broken", Result: "errored"}, {AttemptID: "missing", Result: "errored"}, {AttemptID: "teardown", Result: "errored"}},
 	}
 	if !reflect.DeepEqual(completed, want) {
 		t.Errorf("completed=%v, want %v", completed, want)
 	}
-	// Each lease runs once and lease 1 and 2 retry their failed tests once;
-	// bktec uploads the report of every command.
-	if uploads != 6 {
-		t.Errorf("uploads=%d, want 6", uploads)
+	// Each lease runs once and lease 1 and 2 retry their failed tests once.
+	if uploads != 5 {
+		t.Errorf("uploads=%d, want 5", uploads)
 	}
-	var coded cli.ExitCoder
-	if err == nil || errors.As(err, &coded) || !strings.Contains(err.Error(), "passed attempts: 3; failed attempts: 2; errored attempts: 2") {
-		t.Fatalf("err=%v, want an internal error counting every attempt", err)
+	if err == nil || !strings.Contains(err.Error(), "passed attempts: 4; failed attempts: 1; errored attempts: 3") {
+		t.Fatalf("err=%v, want every attempt counted", err)
 	}
 }
 

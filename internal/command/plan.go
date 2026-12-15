@@ -41,7 +41,7 @@ func Plan(ctx context.Context, cfg *config.Config, testFileList string, outputFo
 
 	testRunner, err := runner.DetectRunner(cfg)
 	if err != nil {
-		return fmt.Errorf("unsupported value for BUILDKITE_TEST_ENGINE_TEST_RUNNER: %w", err)
+		return err
 	}
 
 	testTargets, err := getTestTargets(cfg, testRunner, testFileList)

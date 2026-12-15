@@ -17,7 +17,8 @@ func TestValidatePoolPlanIdentity(t *testing.T) {
 		{"explicit key", "shared", "", "rspec", ""},
 		{"missing key", "", "", "rspec", "POOL_KEY"},
 		{"jest", "shared", "", "jest", ""},
-		{"unsupported runner", "shared", "", "cypress", "requires rspec, jest, playwright or pytest"},
+		{"vitest", "shared", "", "vitest", ""},
+		{"unsupported runner", "shared", "", "cypress", "requires rspec, jest, playwright, pytest or vitest"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := New()
@@ -59,7 +60,8 @@ func TestValidatePoolExecAndConsumeRunners(t *testing.T) {
 		{name: "consume runs pytest with its default result path", command: "consume", runner: "pytest"},
 		{name: "consume rejects pytest fail-fast", command: "consume", runner: "pytest", testCommand: "pytest -q --maxfail=2 {{testExamples}}", wantError: "BUILDKITE_TEST_ENGINE_TEST_CMD"},
 		{name: "consume rejects pytest fail-fast retries", command: "consume", runner: "pytest", retryCommand: "pytest -x {{testExamples}}", wantError: "BUILDKITE_TEST_ENGINE_RETRY_CMD"},
-		{name: "consume runs jest, playwright or pytest", command: "consume", runner: "rspec", resultPath: "out.json", wantError: "running the test command per lease requires jest, playwright or pytest"},
+		{name: "consume runs vitest", command: "consume", runner: "vitest", resultPath: "results.json"},
+		{name: "consume rejects rspec", command: "consume", runner: "rspec", resultPath: "out.json", wantError: "running the test command per lease requires jest, playwright, pytest or vitest"},
 		{name: "consume reads the result path", command: "consume", runner: "jest", wantError: "BUILDKITE_TEST_ENGINE_RESULT_PATH"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -177,6 +179,24 @@ func TestPoolOIDCClaims(t *testing.T) {
 	ordinary, err := c.RequestOIDCToken(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, want, ordinary, "existing plan/run OIDC contract must not change")
+}
+
+func TestPoolRunnerCountIsAtLeastOne(t *testing.T) {
+	for count, want := range map[int]string{4: "", 1: "", 0: "must be at least 1"} {
+		c := New()
+		c.PoolID, c.OrganizationSlug, c.SuiteSlug, c.TestRunner = "pool-1", "acme", "suite", "pytest"
+		c.AccessToken, c.OIDC, c.RunnerCount = "header.payload.signature", false, count
+		if err := c.ValidateForPoolExec(); want == "" {
+			require.NoError(t, err, count)
+		} else {
+			require.ErrorContains(t, err, want, count)
+		}
+	}
+	// Runners that run a test command per lease would share its result file.
+	c := New()
+	c.PoolID, c.OrganizationSlug, c.SuiteSlug, c.TestRunner = "pool-1", "acme", "suite", "pytest"
+	c.AccessToken, c.OIDC, c.RunnerCount = "header.payload.signature", false, 2
+	require.ErrorContains(t, c.ValidateForPoolConsume(), "--runner-count / BUILDKITE_TEST_ENGINE_RUNNER_COUNT requires a persistent runner after --")
 }
 
 func TestPoolRejectsDisabledOIDCWithAPIToken(t *testing.T) {

@@ -5,19 +5,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/buildkite/test-engine-client/v3/internal/plan"
 	"github.com/google/go-cmp/cmp"
 	"github.com/kballard/go-shellquote"
 	"github.com/stretchr/testify/assert"
+	"github.com/urfave/cli/v3"
 )
 
 // Testing happy path where all configurtions are auto configured.
 func TestPytestRun(t *testing.T) {
 	changeCwd(t, "./testdata/pytest")
 
-	pytest := NewPytest(RunnerConfig{})
+	pytest := newPytest(t, RunnerConfig{})
 	testCases := []plan.TestCase{
 		{Path: "test_sample.py"},
 	}
@@ -437,7 +439,7 @@ func TestPytestRun_TestFailedWithoutResultFile(t *testing.T) {
 	changeCwd(t, "./testdata/pytest")
 
 	// When there is TestCommand, but it didn't leave space for ResultPath
-	pytest := NewPytest(RunnerConfig{
+	pytest := newPytest(t, RunnerConfig{
 		TestCommand: "pytest",
 	})
 	testCases := []plan.TestCase{
@@ -457,7 +459,7 @@ func TestPytestRun_TestFailedWithoutResultFile(t *testing.T) {
 func TestPytestRun_CommandFailed(t *testing.T) {
 	changeCwd(t, "./testdata/pytest")
 
-	pytest := NewPytest(RunnerConfig{
+	pytest := newPytest(t, RunnerConfig{
 		TestCommand: "pytest help",
 	})
 
@@ -478,7 +480,7 @@ func TestPytestRun_CommandFailed(t *testing.T) {
 func TestPytestDiscoverTestTargets(t *testing.T) {
 	changeCwd(t, "./testdata/pytest")
 
-	pytest := NewPytest(RunnerConfig{})
+	pytest := newPytest(t, RunnerConfig{})
 
 	got, err := pytest.DiscoverTestTargets()
 	if err != nil {
@@ -500,7 +502,7 @@ func TestPytestCommandNameAndArgs_WithInterpolationPlaceholder(t *testing.T) {
 	testCases := []plan.TestCase{{Path: "failed_test.py"}, {Path: "test_sample.py"}}
 	testCommand := "pytest {{testExamples}} --full-trace --json={{resultPath}}"
 
-	pytest := NewPytest(RunnerConfig{
+	pytest := newPytest(t, RunnerConfig{
 		TestCommand: testCommand,
 		ResultPath:  "result.json",
 	})
@@ -525,7 +527,7 @@ func TestPytestCommandNameAndArgs_WithoutTestExamplesPlaceholder(t *testing.T) {
 	testCases := []plan.TestCase{{Path: "failed_test.py"}, {Path: "test_sample.py"}}
 	testCommand := "pytest --full-trace"
 
-	pytest := NewPytest(RunnerConfig{
+	pytest := newPytest(t, RunnerConfig{
 		TestCommand: testCommand,
 	})
 
@@ -549,7 +551,7 @@ func TestPytestCommandNameAndArgs_InvalidTestCommand(t *testing.T) {
 	testCases := []plan.TestCase{{Path: "failed_test.py"}, {Path: "test_sample.py"}}
 	testCommand := "pytest '{{testExamples}}"
 
-	pytest := NewPytest(RunnerConfig{
+	pytest := newPytest(t, RunnerConfig{
 		TestCommand: testCommand,
 	})
 
@@ -607,7 +609,7 @@ func TestPytestCommandNameAndArgs_WithSpacesInTestCase(t *testing.T) {
 func TestPytestGetExamples(t *testing.T) {
 	changeCwd(t, "./testdata/pytest")
 
-	pytest := NewPytest(RunnerConfig{})
+	pytest := newPytest(t, RunnerConfig{})
 	files := []string{"spells/test_expelliarmus.py"}
 	got, err := pytest.GetExamples(files)
 	if err != nil {
@@ -637,7 +639,7 @@ func TestPytestGetExamples(t *testing.T) {
 }
 
 func TestPytestGetExamples_EmptyFiles(t *testing.T) {
-	pytest := NewPytest(RunnerConfig{})
+	pytest := newPytest(t, RunnerConfig{})
 	got, err := pytest.GetExamples([]string{})
 	if err != nil {
 		t.Errorf("Pytest.GetExamples([]) error = %v", err)
@@ -650,7 +652,7 @@ func TestPytestGetExamples_EmptyFiles(t *testing.T) {
 func TestPytestGetExamples_TagFilter(t *testing.T) {
 	changeCwd(t, "./testdata/pytest")
 
-	pytest := NewPytest(
+	pytest := newPytest(t,
 		RunnerConfig{
 			TagFilters: "team:frontend",
 		},
@@ -805,5 +807,29 @@ func TestPytestResultFormat_JSON(t *testing.T) {
 	pytest := Pytest{useJUnit: false}
 	if got := pytest.ResultFormat(); got != "" {
 		t.Errorf("ResultFormat() = %q, want %q (empty, test collector handles upload)", got, "")
+	}
+}
+
+func newPytest(t *testing.T, c RunnerConfig) Pytest {
+	t.Helper()
+	pytest, err := NewPytest(c)
+	if err != nil {
+		t.Fatalf("NewPytest() error = %v", err)
+	}
+	return pytest
+}
+
+func TestNewPytestTagFiltersWithoutCollector(t *testing.T) {
+	// Without python on PATH, buildkite-test-collector can't be found.
+	t.Setenv("PATH", t.TempDir())
+
+	_, err := NewPytest(RunnerConfig{TagFilters: "team:frontend"})
+
+	var exitCoder cli.ExitCoder
+	if !errors.As(err, &exitCoder) || exitCoder.ExitCode() != 1 {
+		t.Fatalf("NewPytest() error = %v, want an error that exits with status 1", err)
+	}
+	if !strings.Contains(err.Error(), "--tag-filters requires the 'buildkite-test-collector' package") {
+		t.Errorf("NewPytest() error = %q, want it to explain --tag-filters needs buildkite-test-collector", err)
 	}
 }
