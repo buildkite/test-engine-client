@@ -9,14 +9,19 @@ from pathlib import Path
 
 CANONICAL = b"github.com/buildkite/bktest/v3"
 LEGACY = b"github.com/buildkite/test-engine-client/v3"
-MANIFEST = Path(__file__).with_name("manifest")
+MANIFEST = "packaging/cli/legacy-manifest"
 # The runbook replaces these paths even if an export mapping is removed.
 PROJECTED_ROOTS = ("docs", "internal", "util/supported_features")
 PROJECTED_FILES = {".bktest-source", "go.mod", "go.sum", "CHANGELOG.md", "LICENSE.txt"}
 
 
-def mappings():
-    for line in MANIFEST.read_text().splitlines():
+def mappings(git, commit):
+    if git("ls-tree", commit, "--", MANIFEST):
+        manifest = git("show", f"{commit}:{MANIFEST}").decode()
+    else:
+        # Releases before bktest owned the manifest used this fixed mapping.
+        manifest = Path(__file__).with_name("manifest").read_text()
+    for line in manifest.splitlines():
         if line and not line.startswith("#"):
             yield line.split("\t")
 
@@ -33,7 +38,7 @@ def expected_tree(repo, commit):
     tree = {
         ".bktest-source": (0o644, f"repository github.com/buildkite/bktest\ncommit {commit}\n".encode()),
     }
-    for source, destination in mappings():
+    for source, destination in mappings(git, commit):
         entries = git("ls-tree", "-rz", "--full-tree", commit, "--", source)
         if not entries:
             raise ValueError(f"manifest path missing at {commit}: {source}")
@@ -49,6 +54,8 @@ def expected_tree(repo, commit):
                 if name.decode() != source:
                     raise ValueError(f"manifest expected a file: {source}")
                 target = destination
+            if Path(target).is_absolute() or ".." in Path(target).parts:
+                raise ValueError(f"invalid projected path: {target}")
             if target in tree:
                 raise ValueError(f"duplicate projected path: {target}")
             data = git("cat-file", "blob", oid)

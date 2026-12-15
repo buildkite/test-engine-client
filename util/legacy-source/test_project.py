@@ -101,6 +101,18 @@ class ProjectionTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn(f"projected bytes or executable bit differ: {executable}", result.stderr)
 
+            # The same checkout can verify historical and new releases.
+            manifest = write("packaging/cli/legacy-manifest", "internal/\tinternal/\n")
+            git("add", "packaging/cli/legacy-manifest")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "export internal")
+            manifest.unlink()
+            commit = git("rev-parse", "HEAD")
+            current = temp / "current"
+            result = project("generate", current)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((current / "internal/collector/main.go").exists())
+            self.assertFalse((current / "main.go").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
