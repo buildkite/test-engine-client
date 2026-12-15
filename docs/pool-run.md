@@ -9,7 +9,7 @@ leases in one of two ways:
   each lease. RSpec and pytest support this.
 - **With a new test command for each lease**, when you don't pass a command
   after `--`. bktec runs the test command configured like `bktec run` for each
-  lease and each local retry round. Jest, Playwright and pytest support this.
+  lease and each local retry round. Jest, Playwright, pytest, and Vitest support this.
 
 Both ways lease from a pool that `bktec pool plan` created, and share the same
 authentication, local and pool retries, muting, lease prefetching and fallback
@@ -133,6 +133,7 @@ its guide:
 - [Jest](./jest.md#run-tests-from-a-test-scheduler-pool)
 - [Playwright](./playwright.md#run-tests-from-a-test-scheduler-pool)
 - [pytest](./pytest.md#run-tests-from-a-test-scheduler-pool)
+- [Vitest](./vitest.md#run-tests-from-a-test-scheduler-pool)
 
 Test results are uploaded as they are with `bktec run`. A
 [Buildkite test collector](https://buildkite.com/docs/test-engine/test-collection)
@@ -200,14 +201,17 @@ to finish before they lease.
 | `--pool-lease-cost` | unset | Requested cost budget for each lease as `<dimension>=<budget>`; unset uses the Scheduler default. |
 | `--pool-lease-max-attempts` | `0` | Requested maximum attempts per lease; `0` uses the Scheduler default. |
 | `--pool-retry-count` | `0` | Retry failed or errored entries through the Scheduler, rerunning the whole entry. |
+| `--runner-count` | `1` | pytest only: size jobs with `--max-parallelism` for this many runners per `pool run` job; see [Use several CPUs in one job](./pytest.md#use-several-cpus-in-one-job). Also `BUILDKITE_TEST_ENGINE_RUNNER_COUNT`. |
 
 `pool run` takes these options:
 
 | Option | Default | Description |
 | --- | --- | --- |
 | `--pool-id` | required | The ID of the pool created by `bktec pool plan`. |
+| `--pool-lease-ttl-seconds` | `180` | Seconds a lease stays active without a successful heartbeat (1–600). See [Choose a lease lifetime](#choose-a-lease-lifetime). |
 | `--pool-fallback` | `false` | Run this job's share of a local split instead of leasing. `pool plan` sets `BUILDKITE_TEST_ENGINE_POOL_FALLBACK=true` when it falls back. |
 | `--local-retry-count` | `0` | Retry failed, unmuted tests locally before reporting the Scheduler attempt. |
+| `--runner-count` | `1` | pytest persistent runner only: start this many runners in the job, each leasing its own tests; see [Use several CPUs in one job](./pytest.md#use-several-cpus-in-one-job). Also `BUILDKITE_TEST_ENGINE_RUNNER_COUNT`. |
 | `--runner-startup-timeout` | `1m` | Persistent runner only: wait for the runner to become ready. |
 | `--runner-batch-timeout` | `10m` | Persistent runner only: allow a batch to run and submit its report. |
 | `--runner-max-result-mib` | `128` | Persistent runner only: the largest batch report the runner may submit, in MiB. A larger report errors the run with its batch ID and size. bktest holds about three to four times the report's size in memory while reading it. Also `BUILDKITE_TEST_ENGINE_RUNNER_MAX_RESULT_MIB`. |
@@ -229,6 +233,29 @@ bktec pool plan --pool-lease-cost duration_p90_ms=120000 --suite-slug my-suite -
 The deprecated `--pool-lease-duration-ms <ms>` (env:
 `BUILDKITE_TEST_ENGINE_POOL_LEASE_DURATION_MS`) is the same as
 `--pool-lease-cost duration_p50_ms=<ms>`.
+
+## Choose a lease lifetime
+
+By default, a lease expires three minutes after a worker acquires it or last
+renews it. `bktest` sends heartbeats while tests run, so a slow test can run
+longer than three minutes. The TTL doesn't change the batch timeout or how
+much work fits in a lease.
+
+A shorter TTL lets another worker pick up tests sooner if an agent disappears.
+If a network outage or a paused worker prevents renewal, the scheduler can
+reject late results and another worker may run the same tests again.
+
+For workers that experience long interruptions, restore the previous ten-minute
+TTL by setting this on the **worker step**, not the planning step:
+
+```yaml
+env:
+  BUILDKITE_TEST_ENGINE_POOL_LEASE_TTL_SECONDS: "600"
+```
+
+Alternatively, add `--pool-lease-ttl-seconds 600` to `bktest pool run` before
+any `--` separator. The flag overrides the environment variable. Both accept
+whole seconds from 1 to 600. Values below 180 cause more frequent heartbeats.
 
 ## Authentication
 

@@ -77,8 +77,8 @@ func ResolvePool(ctx context.Context, cfg *config.Config, testFileList string, c
 // poolPlanRequest discovers the tests and builds the request that creates or
 // reuses the pool for cfg.PoolKey.
 func poolPlanRequest(ctx context.Context, cfg *config.Config, testFileList string, client *api.Client) (api.PoolPlanParams, error) {
-	if cfg.TestRunner != "rspec" && cfg.TestRunner != "jest" && cfg.TestRunner != "playwright" && cfg.TestRunner != "pytest" {
-		return api.PoolPlanParams{}, fmt.Errorf("pool planning requires the rspec, jest, playwright or pytest runner")
+	if !cfg.SupportsPoolPlanning() {
+		return api.PoolPlanParams{}, fmt.Errorf("pool planning requires the rspec, jest, playwright, pytest or vitest runner")
 	}
 	printRequested(os.Stderr, cfg)
 	for dimension, budget := range cfg.PoolLeaseCosts {
@@ -140,6 +140,9 @@ func PoolPlan(ctx context.Context, cfg *config.Config, testFileList string, outp
 	if cfg.PoolID != "" {
 		return fmt.Errorf("pool plan requires a pool key, not a pool ID; pass the ID to pool run")
 	}
+	if _, err := multiProcessRunner(cfg); err != nil {
+		return err
+	}
 	printPlanningBanner(os.Stderr)
 	client := api.NewClient(api.ClientConfig{
 		ServerBaseURL: cfg.ServerBaseURL, SchedulerBaseURL: cfg.SchedulerBaseURL,
@@ -160,12 +163,29 @@ func PoolPlan(ctx context.Context, cfg *config.Config, testFileList string, outp
 			// at what the server would have recommended.
 			fmt.Fprintf(os.Stderr, "⚠️ Test pool %s did not return recommended parallelism; falling back to --max-parallelism (%d).\n", pool.ID, parallelism)
 		} else {
-			parallelism = *pool.Parallelism
-			fmt.Fprintf(os.Stderr, "  Parallelism: %d (recommended)\n", parallelism)
+			parallelism = jobParallelism(*pool.Parallelism, cfg.RunnerCount)
+			if cfg.RunnerCount > 1 {
+				fmt.Fprintf(os.Stderr, "  Parallelism: %d (recommended %d runners, %d per job)\n", parallelism, *pool.Parallelism, cfg.RunnerCount)
+			} else {
+				fmt.Fprintf(os.Stderr, "  Parallelism: %d (recommended)\n", parallelism)
+			}
 		}
 		env["BUILDKITE_TEST_ENGINE_PARALLELISM"] = strconv.Itoa(parallelism)
 	}
 	return writePoolPlan(env, output, template)
+}
+
+// runnerParallelism asks Test Engine to size the plan for each runner, the
+// unit that leases, so test filtering, the pool's recommendation and its lease
+// budgets all count runners. --max-parallelism still caps jobs.
+func runnerParallelism(maxJobs, runnerCount int) int {
+	return maxJobs * max(runnerCount, 1)
+}
+
+// jobParallelism turns recommended runners into the jobs that run them.
+func jobParallelism(runners, runnerCount int) int {
+	runnerCount = max(runnerCount, 1)
+	return (runners + runnerCount - 1) / runnerCount
 }
 
 // poolSchedulerUnavailable reports whether err means Test Scheduler could not

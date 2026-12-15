@@ -31,7 +31,7 @@ func TestLeaseTTLOnAcquireAndHeartbeat(t *testing.T) {
 			TTL      int      `json:"lease_ttl_seconds"`
 			LeaseIDs []string `json:"lease_ids"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.TTL != 600 {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.TTL != 257 {
 			t.Errorf("lease request body=%+v err=%v", body, err)
 		}
 		switch r.URL.Path {
@@ -50,7 +50,7 @@ func TestLeaseTTLOnAcquireAndHeartbeat(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	c := NewClient(ClientConfig{ServerBaseURL: server.URL, OrganizationSlug: "org"})
+	c := NewClient(ClientConfig{ServerBaseURL: server.URL, OrganizationSlug: "org", LeaseTTLSeconds: 257})
 	if _, err := c.AcquireLease(context.Background(), "pool"); err != nil {
 		t.Fatal(err)
 	}

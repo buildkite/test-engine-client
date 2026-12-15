@@ -35,7 +35,7 @@ func DetectRunner(cfg *config.Config) (TestRunnerWithTargetDiscovery, error) {
 	case "playwright":
 		return NewPlaywright(runnerConfig), nil
 	case "pytest":
-		return NewPytest(runnerConfig), nil
+		return NewPytest(runnerConfig)
 	case "gotest":
 		return NewGoTest(runnerConfig), nil
 	case "cucumber":
@@ -44,6 +44,6 @@ func DetectRunner(cfg *config.Config) (TestRunnerWithTargetDiscovery, error) {
 		return NewCustom(runnerConfig)
 	default:
 		// Update the error message to include the new runner
-		return nil, fmt.Errorf("runner value %q is invalid, possible values are 'rspec', 'jest', 'vitest', 'cypress', 'playwright', 'pytest', 'gotest', 'cucumber', or 'custom'", testRunner)
+		return nil, fmt.Errorf("unsupported value for BUILDKITE_TEST_ENGINE_TEST_RUNNER: runner value %q is invalid, possible values are 'rspec', 'jest', 'vitest', 'cypress', 'playwright', 'pytest', 'gotest', 'cucumber', or 'custom'", testRunner)
 	}
 }

@@ -117,7 +117,7 @@ bktec pool run --suite-slug my-suite --local-retry-count 1
 
 For each lease, bktec runs the test command with the lease's test files, or the node IDs of its tests. Like with `bktec run`, the command must include `--json=` or `--junit-xml`, and the result path defaults to a temporary file.
 
-Each command starts a new pytest session, so every lease pays pytest's startup cost, such as collecting tests and running `conftest.py` and session-scoped fixtures. For suites with expensive setup, we recommend [running every lease in one pytest process](#run-tests-in-one-pytest-process-with-bktec-pool-run) once it's available.
+Each command starts a new pytest session, so every lease pays pytest's startup cost, such as collecting tests and running `conftest.py` and session-scoped fixtures. For suites with expensive setup, we recommend [running every lease in one pytest process](#run-tests-in-one-pytest-process-with-bktec-pool-run).
 
 With `--local-retry-count`, bktec reruns a lease's failed tests by node ID with the retry command, which defaults to the test command.
 
@@ -131,8 +131,7 @@ A lease's tests are reported as passed or failed from the pytest report. All of 
 
 ### Run tests in one pytest process with `bktec pool run`
 
-> [!NOTE]
-> Running pytest in one process requires the `buildkite-pytest` persistent runner, which will ship in a future `buildkite-test-collector` release. It isn't available yet.
+Running pytest in one process requires the `buildkite-pytest` persistent runner from `buildkite-test-collector` 1.10.0 or later. On pytest 9.1 or later, use 1.10.1 or later.
 
 With `buildkite-pytest` after `--`, [`bktec pool run`](./pool-run.md#run-tests-in-one-persistent-runner) starts pytest once through `buildkite-pytest` and runs each of the worker's leases in that process, so the worker pays pytest's startup cost once instead of for each lease. Pass any pytest options after `buildkite-pytest`:
 
@@ -143,3 +142,19 @@ bktec pool run --suite-slug my-suite --test-runner pytest --local-retry-count 1 
 `BUILDKITE_TEST_ENGINE_TEST_CMD` and `BUILDKITE_TEST_ENGINE_RETRY_CMD` don't apply, and bktec doesn't upload results; `buildkite-test-collector` uploads them from the pytest process. `buildkite-pytest` reports tests in the collector's JSON format, so `pool run` rejects test commands with `--junit-xml`. Run `bktec pool plan` where `buildkite-test-collector` is installed and without `--junit-xml` in the test command too, so it plans tests the same way. As when running pytest for each lease, run bktec from pytest's rootdir, and don't use pytest options that stop at a failure.
 
 `buildkite-pytest` keeps running a lease's other files when one fails to collect, so only that file's attempt errors.
+
+#### Use several CPUs in one job
+
+`buildkite-pytest` rejects pytest-xdist's `-n`, `--dist` and `--tx`, because bktec already chooses which tests run. To use several CPUs, pass `--runner-count N` to start `N` `buildkite-pytest` processes in the job, such as one per CPU:
+
+```sh
+bktec pool run --suite-slug my-suite --test-runner pytest --runner-count 4 -- buildkite-pytest
+```
+
+Each runner leases, runs and completes its own tests, so a runner that finishes early takes the next lease instead of waiting for the others. bktec renews the job's leases together, so more runners don't add heartbeat requests, but each runner acquires and completes its own leases.
+
+Each runner sets `PYTEST_XDIST_WORKER` to `gw0`, `gw1` and so on, and `PYTEST_XDIST_WORKER_COUNT` to the runner count, so fixtures that separate workers by those variables keep working. `buildkite-pytest` also provides xdist's `worker_id` fixture, and pytest-django gives each runner its own test database.
+
+If `bktec pool plan` sizes workers with `--max-parallelism`, pass it the same runner count, or set `BUILDKITE_TEST_ENGINE_RUNNER_COUNT` for both steps. Test Scheduler then recommends parallelism for runners, and `pool plan` exports the number of jobs that run them, at most `--max-parallelism`. Without it, `pool plan` asks for a job per runner, and the extra jobs start after the pool is consumed and exit without running tests.
+
+bktec prefixes each runner's output, such as `[runner 1]`. If a runner crashes, the others keep going, its lease errors, and the job fails at the end. Retrying a failed job with more than one runner isn't tested yet.

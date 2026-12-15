@@ -986,6 +986,47 @@ func TestPoolWorkerPrefetchesNextLeaseAtLearnedPace(t *testing.T) {
 	})
 }
 
+func TestJobRetrySchedulerHandsOffRenewedLeaseAfterStartup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lease := costLease("retry", time.Minute)
+		lease.Retry = true
+		lease.ExpiresAt = time.Now().Add(30 * time.Second)
+		startup := &poolSource{leaseLog: leaseLog}
+		r := &jobRetryScheduler{granted: startup.track(&fakePoolScheduler{}, "pool", *lease, "consuming")}
+		time.Sleep(45 * time.Second)
+		response, err := r.AcquireLease(context.Background(), "pool")
+		if err != nil || response.Lease == nil || !response.Lease.Retry || !response.Lease.ExpiresAt.After(time.Now()) {
+			t.Fatalf("retry lease after startup = %+v, err=%v", response.Lease, err)
+		}
+	})
+}
+
+func TestPoolWorkerDispatchesRenewedPrefetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		s := newPoolSource(cancel)
+		two := costLease("two", time.Minute)
+		// Prefetched at 47s, renewed at 50s, dispatched at 61s.
+		two.ExpiresAt = time.Now().Add(56 * time.Second)
+		f := &fakePoolScheduler{
+			acquire:  leaseSequence(costLease("one", time.Minute), two),
+			complete: func(context.Context, []api.AttemptResult) error { return nil },
+		}
+		go s.work(ctx, f, api.Pool{ID: "pool"}, 0)
+		time.Sleep(time.Second)
+		one := dispatchOffered(t, s, "one")
+		time.Sleep(time.Minute)
+		passBatch(s, one)
+		passBatch(s, dispatchOffered(t, s, "two"))
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if err := s.outcome(); err != nil || s.passedAttempts != 2 {
+			t.Fatalf("outcome=%v passed=%d", err, s.passedAttempts)
+		}
+	})
+}
+
 func TestPoolWorkerReleasesUnusedPrefetchedLease(t *testing.T) {
 	for _, mode := range []string{"idle", "terminating"} {
 		t.Run(mode, func(t *testing.T) {

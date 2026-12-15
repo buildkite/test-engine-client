@@ -13,6 +13,7 @@ import (
 	"github.com/buildkite/test-engine-client/v3/internal/debug"
 	"github.com/buildkite/test-engine-client/v3/internal/plan"
 	"github.com/kballard/go-shellquote"
+	"github.com/urfave/cli/v3"
 	"golang.org/x/mod/semver"
 )
 
@@ -25,7 +26,16 @@ func (p Pytest) Name() string {
 	return "pytest"
 }
 
-func NewPytest(c RunnerConfig) Pytest {
+// RunnerProcessEnv names each buildkite-pytest like a pytest-xdist worker,
+// so per-worker isolation (test databases, ports) that reads these variables
+// keeps working.
+func (p Pytest) RunnerProcessEnv(index, count int) []string {
+	return []string{fmt.Sprintf("PYTEST_XDIST_WORKER=gw%d", index), fmt.Sprintf("PYTEST_XDIST_WORKER_COUNT=%d", count)}
+}
+
+// NewPytest returns a pytest runner, or an error that exits with status 1
+// when c needs buildkite-test-collector features that aren't installed.
+func NewPytest(c RunnerConfig) (Pytest, error) {
 	// buildkite-pytest, pool exec's persistent runner, is part of
 	// buildkite-test-collector and reports its JSON, whether or not bktec's
 	// python can import it.
@@ -37,9 +47,7 @@ func NewPytest(c RunnerConfig) Pytest {
 		// Ensure buildkite-test-collector version is >1.2.0 for --tag-filters support
 		if c.TagFilters != "" {
 			if err := checkBuildkiteTestCollectorVersion("1.2.0"); err != nil {
-				fmt.Fprintln(os.Stderr, "Error:", err)
-				fmt.Fprintln(os.Stderr, "Please upgrade with: pip install --upgrade buildkite-test-collector")
-				os.Exit(1)
+				return Pytest{}, cli.Exit(fmt.Sprintf("Error: %v\nPlease upgrade with: pip install --upgrade buildkite-test-collector", err), 1)
 			}
 		}
 		if c.TestCommand == "" {
@@ -50,9 +58,7 @@ func NewPytest(c RunnerConfig) Pytest {
 		}
 	} else {
 		if c.TagFilters != "" {
-			fmt.Fprintln(os.Stderr, "Error: --tag-filters requires the 'buildkite-test-collector' package.")
-			fmt.Fprintln(os.Stderr, "Please install it with: pip install buildkite-test-collector.")
-			os.Exit(1)
+			return Pytest{}, cli.Exit("Error: --tag-filters requires the 'buildkite-test-collector' package.\nPlease install it with: pip install buildkite-test-collector.", 1)
 		}
 		if c.TestCommand == "" {
 			c.TestCommand = "pytest {{testExamples}} --junit-xml={{resultPath}}"
@@ -68,9 +74,7 @@ func NewPytest(c RunnerConfig) Pytest {
 		useJUnit = true
 	} else if strings.Contains(c.TestCommand, "--json=") {
 		if !pluginInstalled {
-			fmt.Fprintln(os.Stderr, "Error: --json requires the 'buildkite-test-collector' package to be installed.")
-			fmt.Fprintln(os.Stderr, "Please install it with: pip install buildkite-test-collector.")
-			os.Exit(1)
+			return Pytest{}, cli.Exit("Error: --json requires the 'buildkite-test-collector' package to be installed.\nPlease install it with: pip install buildkite-test-collector.", 1)
 		}
 		useJUnit = false
 	}
@@ -92,7 +96,7 @@ func NewPytest(c RunnerConfig) Pytest {
 	return Pytest{
 		RunnerConfig: c,
 		useJUnit:     useJUnit,
-	}
+	}, nil
 }
 
 func (p Pytest) ResultFormat() string {

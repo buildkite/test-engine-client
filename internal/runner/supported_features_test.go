@@ -22,7 +22,7 @@ func TestSupportedFeatures_SplitBySelectorSupportedRunners(t *testing.T) {
 	jest := NewJest(runnerConfig)
 	playwright := NewPlaywright(runnerConfig)
 	cypress := NewCypress(runnerConfig)
-	pytest := NewPytest(runnerConfig)
+	pytest := newPytest(t, runnerConfig)
 	gotest := NewGoTest(runnerConfig)
 	cucumber := NewCucumber(runnerConfig)
 	vitest := NewVitest(runnerConfig)
@@ -77,7 +77,7 @@ func TestSupportedFeatures_SplitByExampleRequiresExampleDiscoverer(t *testing.T)
 		NewJest(runnerConfig),
 		NewPlaywright(runnerConfig),
 		NewCypress(runnerConfig),
-		NewPytest(runnerConfig),
+		newPytest(t, runnerConfig),
 		NewGoTest(runnerConfig),
 		NewCucumber(runnerConfig),
 		NewVitest(runnerConfig),
