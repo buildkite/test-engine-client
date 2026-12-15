@@ -9,10 +9,10 @@ python3 util/legacy-source/project.py generate "$canonical_repo" "$canonical_sha
 python3 util/legacy-source/project.py check "$canonical_repo" "$canonical_sha" "$projection"
 ```
 
-Use a full commit SHA and a new output directory. The manifest maps the CLI
-source and its fixtures to the old module, moving `cmd/bktest` back to the root.
-Review manifest changes when canonical CLI ownership changes; do not include
-collector or shared repository directories. Legacy README, repository metadata,
+Use a full commit SHA and a new output directory. The projector reads
+`packaging/cli/legacy-manifest` from that bktest commit. Keep the local
+`manifest` unchanged: it reproduces older commits without a manifest.
+The mapping moves `cmd/bktest` back to the root. Legacy README, repository metadata,
 CI and distribution configuration stay at the legacy boundary. The projection
 contains `.bktest-source` with the canonical commit and preserves Git executable
 bits. `check` compares exact file membership, bytes, and executable bits.
