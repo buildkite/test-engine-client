@@ -1,6 +1,7 @@
 package command
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -20,6 +21,7 @@ import (
 	"github.com/buildkite/test-engine-client/v3/internal/config"
 	"github.com/buildkite/test-engine-client/v3/internal/debug"
 	"github.com/buildkite/test-engine-client/v3/internal/plan"
+	"github.com/buildkite/test-engine-client/v3/internal/programstatus"
 	"github.com/buildkite/test-engine-client/v3/internal/runner"
 	"github.com/buildkite/test-engine-client/v3/internal/runnerexec"
 	"github.com/urfave/cli/v3"
@@ -31,6 +33,10 @@ func PoolExec(ctx context.Context, cfg *config.Config, files string, argv []stri
 	if len(argv) == 0 {
 		return errors.New("pool exec requires a runner executable")
 	}
+	processes, err := multiProcessRunner(cfg)
+	if err != nil {
+		return err
+	}
 	return poolWork(ctx, cfg, files, retries, func(ctx context.Context, source *poolSource) error {
 		// #nosec G204 G702 -- the runner executable and arguments are explicitly supplied by the CLI user after --.
 		cmd := exec.Command(argv[0], argv[1:]...)
@@ -40,8 +46,215 @@ func PoolExec(ctx context.Context, cfg *config.Config, files string, argv []stri
 		// example when Python's readline setup changes the terminal settings.
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
+		if source.runnerCount > 1 {
+			cmd.Env = append(os.Environ(), processes.RunnerProcessEnv(source.runner, source.runnerCount)...)
+			out := &prefixWriter{w: os.Stdout, prefix: runnerPrefix(source.runner)}
+			defer out.flush()
+			cmd.Stdout, cmd.Stderr = out, out
+		}
 		return runnerexec.Run(ctx, cmd, source, opts)
 	})
+}
+
+// multiProcessRunner returns the runner that names each of a job's runner
+// processes, or nil for one runner. It rejects --runner-count above 1 for
+// runners that can't run several.
+func multiProcessRunner(cfg *config.Config) (runner.MultiProcessRunner, error) {
+	if cfg.RunnerCount <= 1 {
+		return nil, nil
+	}
+	testRunner, err := runner.DetectRunner(cfg)
+	if err != nil {
+		return nil, err
+	}
+	processes, ok := testRunner.(runner.MultiProcessRunner)
+	if !ok {
+		return nil, fmt.Errorf("--runner-count above 1 isn't supported for %s", cfg.TestRunner)
+	}
+	return processes, nil
+}
+
+// runnerPrefix names runner i in its output and lease log lines.
+func runnerPrefix(i int) string {
+	return fmt.Sprintf("[runner %d] ", i)
+}
+
+// outputMu keeps lines from several runners whole on stdout.
+var outputMu sync.Mutex
+
+// prefixWriter writes complete lines with a prefix naming their runner.
+type prefixWriter struct {
+	w      io.Writer
+	prefix string
+	buf    []byte
+}
+
+func (p *prefixWriter) Write(b []byte) (int, error) {
+	p.buf = append(p.buf, b...)
+	for {
+		i := bytes.IndexByte(p.buf, '\n')
+		if i < 0 {
+			return len(b), nil
+		}
+		p.writeLine(p.buf[:i+1])
+		p.buf = p.buf[i+1:]
+	}
+}
+
+func (p *prefixWriter) flush() {
+	if len(p.buf) > 0 {
+		p.writeLine(append(p.buf, '\n'))
+		p.buf = nil
+	}
+}
+
+func (p *prefixWriter) writeLine(line []byte) {
+	outputMu.Lock()
+	defer outputMu.Unlock()
+	fmt.Fprintf(p.w, "%s%s", p.prefix, line)
+}
+
+// leaseHeartbeater renews several leases in one request.
+type leaseHeartbeater interface {
+	HeartbeatLeases(ctx context.Context, poolID string, leaseIDs []string) (map[string]api.LeaseHeartbeat, error)
+}
+
+const (
+	// sharedEmptyLeaseTTL is how long a job's runners reuse an empty lease
+	// response, a little under a worker's 7-second empty lease backoff, so
+	// N idle runners make about one empty lease request per backoff instead of
+	// N and stay under the Scheduler's per-job empty lease quota.
+	sharedEmptyLeaseTTL = 6 * time.Second
+	// sharedHeartbeatTTL is how long a lease's renewal from another lease's
+	// heartbeat stands in for its own, capped further for short leases.
+	sharedHeartbeatTTL = 45 * time.Second
+)
+
+// runnerScheduler is the Scheduler client that a job's runners share. It
+// shares empty lease responses, and renews all of the job's leases together
+// when any one of them heartbeats.
+type runnerScheduler struct {
+	poolScheduler
+	heartbeats leaseHeartbeater
+
+	mu         sync.Mutex
+	emptyUntil time.Time
+	emptyState string
+	// leases holds the job's leases that heartbeat together, with their last
+	// renewal. Completing or releasing a lease removes it first, because one
+	// lease the Scheduler no longer holds fails the whole heartbeat.
+	leases map[string]sharedHeartbeat
+	// heartbeating serializes heartbeat requests, so a lease waiting on one
+	// reuses its renewal instead of sending another.
+	heartbeating sync.Mutex
+	// acquiring holds one token, serializing lease requests so runners waiting
+	// on one reuse its empty response instead of each sending another.
+	acquiring chan struct{}
+}
+
+type sharedHeartbeat struct {
+	api.LeaseHeartbeat
+	at time.Time
+}
+
+func newRunnerScheduler(client poolScheduler) *runnerScheduler {
+	r := &runnerScheduler{poolScheduler: client, leases: map[string]sharedHeartbeat{}, acquiring: make(chan struct{}, 1)}
+	r.heartbeats, _ = client.(leaseHeartbeater)
+	return r
+}
+
+func (r *runnerScheduler) AcquireLease(ctx context.Context, poolID string) (api.LeaseResponse, error) {
+	select {
+	case r.acquiring <- struct{}{}:
+		defer func() { <-r.acquiring }()
+	case <-ctx.Done():
+		return api.LeaseResponse{}, ctx.Err()
+	}
+	r.mu.Lock()
+	if time.Now().Before(r.emptyUntil) {
+		var response api.LeaseResponse
+		response.Pool.ID, response.Pool.State = poolID, r.emptyState
+		r.mu.Unlock()
+		return response, nil
+	}
+	r.mu.Unlock()
+	response, err := r.poolScheduler.AcquireLease(ctx, poolID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case err != nil:
+	case response.Lease != nil:
+		r.leases[response.Lease.ID] = sharedHeartbeat{}
+	case response.Pool.State != "consumed":
+		r.emptyUntil, r.emptyState = time.Now().Add(sharedEmptyLeaseTTL), response.Pool.State
+	}
+	return response, err
+}
+
+func (r *runnerScheduler) HeartbeatLease(ctx context.Context, poolID, leaseID string) (api.LeaseHeartbeat, error) {
+	r.heartbeating.Lock()
+	defer r.heartbeating.Unlock()
+	r.mu.Lock()
+	cached, shared := r.leases[leaseID]
+	var ids []string
+	if shared && r.heartbeats != nil {
+		// Stop reusing a renewal before the next heartbeat, due one third of the way to expiry.
+		age := time.Since(cached.at)
+		if age < sharedHeartbeatTTL && (cached.PoolConsumed || age < cached.ExpiresAt.Sub(cached.at)/4) {
+			r.mu.Unlock()
+			return cached.LeaseHeartbeat, nil
+		}
+		ids = append(ids, leaseID)
+		for id := range r.leases {
+			if id != leaseID {
+				ids = append(ids, id)
+			}
+		}
+	}
+	r.mu.Unlock()
+	if len(ids) > 1 {
+		heartbeats, err := r.heartbeats.HeartbeatLeases(ctx, poolID, ids)
+		if err == nil {
+			r.mu.Lock()
+			for id, heartbeat := range heartbeats {
+				if _, ok := r.leases[id]; ok {
+					r.leases[id] = sharedHeartbeat{heartbeat, time.Now()}
+				}
+			}
+			r.mu.Unlock()
+			return heartbeats[leaseID], nil
+		}
+		// Another lease may have been lost or reached its maximum lifetime;
+		// renew this one alone, and it removes itself if it fails too.
+		debug.Printf("Shared heartbeat for %d leases failed; renewing lease %s alone: %v", len(ids), leaseID, err)
+	}
+	heartbeat, err := r.poolScheduler.HeartbeatLease(ctx, poolID, leaseID)
+	r.mu.Lock()
+	if _, ok := r.leases[leaseID]; ok {
+		if err != nil {
+			delete(r.leases, leaseID)
+		} else {
+			r.leases[leaseID] = sharedHeartbeat{heartbeat, time.Now()}
+		}
+	}
+	r.mu.Unlock()
+	return heartbeat, err
+}
+
+func (r *runnerScheduler) CompleteLease(ctx context.Context, poolID, leaseID string, results []api.AttemptResult) error {
+	r.unshare(leaseID)
+	return r.poolScheduler.CompleteLease(ctx, poolID, leaseID, results)
+}
+
+func (r *runnerScheduler) ReleaseLease(ctx context.Context, poolID, leaseID string) error {
+	r.unshare(leaseID)
+	return r.poolScheduler.ReleaseLease(ctx, poolID, leaseID)
+}
+
+func (r *runnerScheduler) unshare(leaseID string) {
+	r.mu.Lock()
+	delete(r.leases, leaseID)
+	r.mu.Unlock()
 }
 
 // errPoolPlanFellBack is why a worker given cfg.PoolFallback runs a local
@@ -72,6 +285,7 @@ func poolWork(ctx context.Context, cfg *config.Config, files string, retries int
 	}
 	client := api.NewClient(api.ClientConfig{
 		ServerBaseURL: cfg.ServerBaseURL, SchedulerBaseURL: cfg.SchedulerBaseURL,
+		LeaseTTLSeconds:  cfg.PoolLeaseTTLSeconds,
 		OrganizationSlug: cfg.OrganizationSlug, TokenProvider: refreshingPoolToken(cfg.AccessToken, mint, cfg.OIDCLifetime),
 	})
 	pool, err := ResolvePool(ctx, cfg, files, client, true)
@@ -104,7 +318,9 @@ func poolWork(ctx context.Context, cfg *config.Config, files string, retries int
 			return err
 		}
 		if ok && response.Lease != nil {
-			retry.granted = &response
+			// No runner owns the lease until the first one connects.
+			startup := &poolSource{leaseLog: leaseLog}
+			retry.granted = startup.track(client, pool.ID, *response.Lease, response.Pool.State)
 			pool.State = response.Pool.State
 		}
 	}
@@ -145,7 +361,7 @@ func poolWork(ctx context.Context, cfg *config.Config, files string, retries int
 	if retry != nil {
 		defer retry.releaseGranted(pool.ID)
 	}
-	return runPool(ctx, scheduler, pool, retries, cfg.JobRetryCount, leaseLog, run, checkJob)
+	return runPoolRunners(ctx, scheduler, pool, retries, cfg.JobRetryCount, max(cfg.RunnerCount, 1), leaseLog, run, checkJob)
 }
 
 // jobRetryScheduler leases for a retried Buildkite job. While the pool's
@@ -157,7 +373,7 @@ type jobRetryScheduler struct {
 	*api.Client
 	mu sync.Mutex
 	// granted is a retry lease acquired before the runner started.
-	granted *api.LeaseResponse
+	granted *poolLease
 	// originalRun is set while the original run was last found active.
 	originalRun bool
 	// unavailable is set when the server or pool can't lease job retries.
@@ -171,8 +387,15 @@ func (r *jobRetryScheduler) AcquireLease(ctx context.Context, poolID string) (ap
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.granted != nil {
-		response := *r.granted
+		lease := r.granted
 		r.granted = nil
+		lease.stop()
+		if !lease.owned || !time.Now().Before(lease.expires) {
+			return api.LeaseResponse{}, errors.New("lost retry lease during runner startup")
+		}
+		lease.ExpiresAt = lease.expires
+		response := api.LeaseResponse{Lease: &lease.Lease}
+		response.Pool.ID, response.Pool.State = poolID, lease.state
 		return response, nil
 	}
 	if response, ok, err := r.acquireRetryLocked(ctx, poolID); ok || err != nil {
@@ -204,10 +427,14 @@ func (r *jobRetryScheduler) releaseGranted(poolID string) {
 	if granted == nil {
 		return
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), granted.Lease.ExpiresAt)
+	granted.stop()
+	if !granted.owned {
+		return
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), granted.expires)
 	defer cancel()
-	if err := r.ReleaseLease(ctx, poolID, granted.Lease.ID); err != nil {
-		leaseLog.Printf("Failed to release unused retry lease %s: %v", granted.Lease.ID, err)
+	if err := r.ReleaseLease(ctx, poolID, granted.ID); err != nil {
+		leaseLog.Printf("Failed to release unused retry lease %s: %v", granted.ID, err)
 	}
 }
 
@@ -306,7 +533,8 @@ func runStaticSplit(ctx context.Context, cfg *config.Config, err error, files st
 	}
 	// Local leases are an implementation detail; like bktec run, show only the
 	// runner's output and the final result.
-	return runPool(ctx, scheduler, api.Pool{ID: "fallback", State: "consuming"}, retries, cfg.JobRetryCount, log.New(io.Discard, "", 0), run, nil)
+	// Several runners share the job's share through the one fallback scheduler.
+	return runPoolRunners(ctx, scheduler, api.Pool{ID: "fallback", State: "consuming"}, retries, cfg.JobRetryCount, max(cfg.RunnerCount, 1), log.New(io.Discard, "", 0), run, nil)
 }
 
 // fallbackLeaseTTL is how long a local fallback lease stays owned between
@@ -346,44 +574,94 @@ func (f *fallbackScheduler) CompleteLease(context.Context, string, string, []api
 func (f *fallbackScheduler) ReleaseLease(context.Context, string, string) error { return nil }
 
 func runPool(ctx context.Context, client poolScheduler, pool api.Pool, retries, jobRetryCount int, leases *log.Logger, run poolRunner, checkJob func(context.Context) (bool, error)) error {
+	return runPoolRunners(ctx, client, pool, retries, jobRetryCount, 1, leases, run, checkJob)
+}
+
+// runPoolRunners runs `runners` persistent runners, each with its own pool
+// source: its own socket, session, lease, heartbeat and prefetch. They share
+// the client, its token and empty lease responses. A Scheduler or accounting
+// error stops them all; a runner crash stops only that runner.
+func runPoolRunners(ctx context.Context, client poolScheduler, pool api.Pool, retries, jobRetryCount, runners int, leases *log.Logger, run poolRunner, checkJob func(context.Context) (bool, error)) error {
 	fmt.Println("+++ Buildkite Test Engine Client: Running tests")
+	programstatus.Working("Running tests")
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	source := newPoolSource(cancel)
-	source.leaseLog = leases
-	source.connected = make(chan struct{})
-	done := make(chan struct{})
-	go func() { defer close(done); source.work(workCtx, client, pool, retries) }()
-	err := run(workCtx, source)
-	cancel()
-	<-done
-	outcome := source.outcome()
-	printPoolSummary(os.Stdout, source)
+	var prefetchSlot chan struct{}
+	if runners > 1 {
+		client = newRunnerScheduler(client)
+		prefetchSlot = make(chan struct{}, 1)
+	}
+	sources := make([]*poolSource, runners)
+	runErrs := make([]error, runners)
+	var wg sync.WaitGroup
+	for i := range sources {
+		sourceCtx, sourceCancel := context.WithCancel(workCtx)
+		source := newPoolSource(sourceCancel)
+		source.runner, source.runnerCount = i, runners
+		source.prefetchSlot = prefetchSlot
+		source.stopJob = cancel
+		source.leaseLog = leases
+		if runners > 1 {
+			source.leaseLog = log.New(leases.Writer(), runnerPrefix(i), 0)
+		}
+		source.connected = make(chan struct{})
+		sources[i] = source
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer sourceCancel()
+			done := make(chan struct{})
+			go func() { defer close(done); source.work(sourceCtx, client, pool, retries) }()
+			runErrs[i] = run(sourceCtx, source)
+			// A crashed runner fails the job when every runner has stopped, but
+			// the others keep running their leases instead of erroring them.
+			source.mu.Lock()
+			source.runnerExited = true
+			source.mu.Unlock()
+			sourceCancel()
+			<-done
+		}()
+	}
+	wg.Wait()
+	var err, sourceErr error
+	var passed, failed, errored int
+	for i, source := range sources {
+		err = errors.Join(err, runErrs[i])
+		sourceErr = errors.Join(sourceErr, source.err)
+		passed += source.passedAttempts
+		failed += source.failedAttempts
+		errored += source.erroredAttempts
+		printPoolSummary(os.Stdout, source)
+	}
+	outcome := sourceErr
+	if failed != 0 || errored != 0 {
+		outcome = errors.Join(sourceErr, fmt.Errorf("pool execution: passed attempts: %d; failed attempts: %d; errored attempts: %d", passed, failed, errored))
+	}
 	debug.Printf("Pool runner stopped (runner error=%v, worker error=%v)", err, outcome)
 	if err == nil && outcome == nil {
-		fmt.Fprintf(os.Stdout, "pool execution: passed attempts: %d; failed attempts: 0; errored attempts: 0\n", source.passedAttempts)
+		fmt.Fprintf(os.Stdout, "pool execution: passed attempts: %d; failed attempts: 0; errored attempts: 0\n", passed)
 	}
 	// Execution and accounting failures must not be masked by a successful
 	// Scheduler outcome. Attempt failures alone defer to the job's contribution.
 	// Retried jobs also need the check for terminal failures in retry ancestors.
-	if err == nil && source.err == nil && checkJob != nil && (jobRetryCount > 0 || source.failedAttempts > 0 || source.erroredAttempts > 0) {
-		failed, checkErr := checkJob(ctx)
+	if err == nil && sourceErr == nil && checkJob != nil && (jobRetryCount > 0 || failed > 0 || errored > 0) {
+		participated, checkErr := checkJob(ctx)
 		var unavailable *api.NotFoundError
 		if !errors.As(checkErr, &unavailable) {
 			if checkErr != nil {
 				return checkErr
 			}
-			if failed {
+			if participated {
 				return cli.Exit("This job participated in a terminal Test Scheduler failure.", 1)
 			}
-			if source.failedAttempts > 0 || source.erroredAttempts > 0 {
+			if failed > 0 || errored > 0 {
 				fmt.Println("Test Scheduler confirmed no terminal failures for this worker.")
 			}
 			return nil
 		}
 		debug.Printf("Job failure API unavailable; using local attempt results")
 	}
-	if err == nil && source.err == nil && source.erroredAttempts == 0 && source.failedAttempts > 0 {
+	if err == nil && sourceErr == nil && errored == 0 && failed > 0 {
 		return cli.Exit(outcome, 1)
 	}
 	return errors.Join(err, outcome)

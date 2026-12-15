@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"os/exec"
 	"testing"
 
 	"github.com/buildkite/test-engine-client/v3/internal/config"
@@ -102,5 +103,61 @@ func TestMakePromiseFailureCommand(t *testing.T) {
 		if cmd.Args[i] != want[i] {
 			t.Errorf("args[%d] = %q, want %q", i, cmd.Args[i], want[i])
 		}
+	}
+}
+
+func TestRunStatusMessage(t *testing.T) {
+	exitOne := exec.Command("sh", "-c", "exit 1").Run()
+	exitTwo := exec.Command("sh", "-c", "exit 2").Run()
+
+	mutedOnlyFailures := resultWith([]plan.TestCase{testCase("b_spec.rb")}, func(r *runner.RunResult) {
+		r.RecordTestResult(testCase("a_spec.rb"), runner.TestStatusPassed)
+		r.RecordTestResult(testCase("b_spec.rb"), runner.TestStatusFailed)
+	})
+	hardFailures := resultWith([]plan.TestCase{testCase("c_spec.rb")}, func(r *runner.RunResult) {
+		r.RecordTestResult(testCase("a_spec.rb"), runner.TestStatusPassed)
+		r.RecordTestResult(testCase("b_spec.rb"), runner.TestStatusFailed)
+		r.RecordTestResult(testCase("c_spec.rb"), runner.TestStatusFailed)
+	})
+	allPassed := resultWith(nil, func(r *runner.RunResult) {
+		r.RecordTestResult(testCase("a_spec.rb"), runner.TestStatusPassed)
+	})
+	passedOnRetry := resultWith(nil, func(r *runner.RunResult) {
+		r.RecordTestResult(testCase("a_spec.rb"), runner.TestStatusPassed)
+		r.RecordTestResult(testCase("b_spec.rb"), runner.TestStatusFailed)
+		r.RecordTestResult(testCase("b_spec.rb"), runner.TestStatusPassed)
+	})
+
+	mutedAndSkipped := resultWith([]plan.TestCase{testCase("a_spec.rb")}, func(r *runner.RunResult) {
+		r.RecordTestResult(testCase("a_spec.rb"), runner.TestStatusPassed)
+		r.RecordTestResult(testCase("b_spec.rb"), runner.TestStatusSkipped)
+	})
+
+	tests := []struct {
+		name    string
+		result  runner.RunResult
+		runErr  error
+		wantErr bool
+		want    string
+	}{
+		{"muted-only failures exiting 1 are done", mutedOnlyFailures, exitOne, false, "1 passed, 1 muted failed"},
+		{"muted-only failures exiting 2 report the exit", mutedOnlyFailures, exitTwo, true, ""},
+		{"unmuted failures", hardFailures, exitOne, true, "1 failed, 1 passed, 1 muted failed"},
+		{"non-zero exit after every test passed reports the exit", allPassed, exitOne, true, ""},
+		{"passed", allPassed, nil, false, "1 passed"},
+		{"passed on retry", passedOnRetry, nil, false, "1 passed, 1 passed on retry"},
+		{"only muted and skipped tests ran", mutedAndSkipped, nil, false, "1 muted passed, 1 skipped"},
+		{"passed without per-test results", resultWith(nil, func(*runner.RunResult) {}), nil, false, "Tests passed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := runOutcome("rspec", tt.result, tt.runErr)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("runOutcome() = %v, want error: %v", err, tt.wantErr)
+			}
+			if got := runStatusMessage(tt.result, err); got != tt.want {
+				t.Errorf("runStatusMessage() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

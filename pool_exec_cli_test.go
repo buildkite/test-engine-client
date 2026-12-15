@@ -18,7 +18,8 @@ func TestPoolRunCLIChoosesRunner(t *testing.T) {
 		args                    []string
 	}{
 		{name: "runner after -- runs pool exec", runner: "jest", args: []string{"--", "buildkite-rspec"}, wantError: "a persistent runner after -- requires rspec or pytest"},
-		{name: "no runner runs pool consume", runner: "rspec", wantError: "running the test command per lease requires jest, playwright or pytest"},
+		{name: "no runner runs pool consume", runner: "rspec", wantError: "running the test command per lease requires jest, playwright, pytest or vitest"},
+		{name: "vitest runs whole files only", runner: "vitest", args: []string{"--split-by-example"}, wantError: "split by example is not supported for Vitest pools"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg = config.New()

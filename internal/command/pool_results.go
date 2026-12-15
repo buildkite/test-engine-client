@@ -202,7 +202,7 @@ func (r *poolResults) absorb(tests []plan.TestCase, owners []int, retry bool, re
 		r.reported[owners[match]][key] = test
 	}
 	for i, test := range tests {
-		if !seen[i] && test.Format == plan.TestCaseFormatExample {
+		if !seen[i] && (test.Format == plan.TestCaseFormatExample || result.ReportFormat == "vitest-json") {
 			r.broken[owners[i]] = true
 		}
 	}

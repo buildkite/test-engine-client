@@ -57,6 +57,36 @@ func TestPoolPlanCLILeaseOptions(t *testing.T) {
 	require.Equal(t, 25, cfg.PoolLeaseMaxAttempts, "the flag overrides the environment")
 }
 
+func TestPoolRunLeaseTTL(t *testing.T) {
+	t.Cleanup(func() { cfg = config.New() })
+	for _, tc := range []struct {
+		env  string
+		args []string
+		want int
+	}{
+		{"", nil, 180},
+		{"600", nil, 600},
+		{"600", []string{"--pool-lease-ttl-seconds", "1"}, 1},
+		{"0", nil, 0},
+		{"", []string{"--pool-lease-ttl-seconds", "601"}, 0},
+	} {
+		cfg = config.New()
+		t.Setenv("BUILDKITE_TEST_ENGINE_POOL_LEASE_TTL_SECONDS", tc.env)
+		cmd := &cli.Command{Name: "run", Flags: poolRunCommandFlags(), Action: func(_ context.Context, _ *cli.Command) error {
+			cfg.PoolID, cfg.OrganizationSlug, cfg.SuiteSlug, cfg.TestRunner = "pool", "org", "suite", "rspec"
+			cfg.AccessToken, cfg.OIDC = "header.payload.signature", false
+			return cfg.ValidateForPoolExec()
+		}}
+		err := cmd.Run(context.Background(), append([]string{"run"}, tc.args...))
+		if tc.want == 0 {
+			require.ErrorContains(t, err, "pool-lease-ttl-seconds")
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.PoolLeaseTTLSeconds)
+		}
+	}
+}
+
 func TestPoolPlanCLIBindsPoolRetries(t *testing.T) {
 	for _, tc := range []struct {
 		name string

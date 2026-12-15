@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 
 	"github.com/buildkite/test-engine-client/v3/internal/command"
 	"github.com/buildkite/test-engine-client/v3/internal/config"
 	"github.com/buildkite/test-engine-client/v3/internal/debug"
 	"github.com/buildkite/test-engine-client/v3/internal/git"
+	"github.com/buildkite/test-engine-client/v3/internal/programstatus"
 	"github.com/buildkite/test-engine-client/v3/internal/runnerexec"
 	"github.com/buildkite/test-engine-client/v3/internal/version"
 	"github.com/urfave/cli/v3"
@@ -21,9 +23,53 @@ import (
 var cfg = config.New()
 
 func main() {
+	programstatus.Init(statusRecordID(os.Args[1:]))
 	if err := cliCommand.Run(context.Background(), os.Args); err != nil {
+		// Errors from before a command's action runs, such as invalid flags.
+		finishStatus(err)
 		logErrorAndExit(err)
 	}
+}
+
+// statusRecordID names the program status record of the command args run after
+// its full name, such as bktest/pool/run, or bktest when it names no command.
+func statusRecordID(args []string) string {
+	id, cmd := "bktest", cliCommand
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if cmd = cmd.Command(arg); cmd == nil {
+			break
+		}
+		id += "/" + cmd.Name
+	}
+	return id
+}
+
+// reportStatus reports a command as working with msg while action runs, and
+// then how it ended.
+func reportStatus(msg string, action cli.ActionFunc) cli.ActionFunc {
+	return func(ctx context.Context, cmd *cli.Command) error {
+		programstatus.Working(msg)
+		err := action(ctx, cmd)
+		finishStatus(err)
+		return err
+	}
+}
+
+// finishStatus reports how the command ended, unless it already has. Only
+// SIGINT or SIGTERM interrupts a command: an error that wraps
+// context.Canceled, such as a pool worker losing its lease, is a failure.
+func finishStatus(err error) {
+	if errors.Is(err, runnerexec.ErrInterrupted) {
+		programstatus.Interrupted()
+		return
+	}
+	programstatus.Finish(err, "")
 }
 
 func run(ctx context.Context, cmd *cli.Command) error {

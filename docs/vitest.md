@@ -76,3 +76,34 @@ export BUILDKITE_TEST_ENGINE_RETRY_COUNT=2
 
 > [!IMPORTANT]
 > Make sure to append `--testNamePattern '{{testNamePattern}}' --reporter=default --reporter=json --outputFile {{resultPath}}` in your custom retry command.
+
+## Run tests from a Test Scheduler pool
+
+[Create a pool](./pool-run.md#create-the-pool-with-bktec-pool-plan) with `--test-runner vitest`. Pass the pool ID and fallback flag to each worker. Use the same working directory and file patterns in both steps.
+
+Run this command in each worker to start a new Vitest process for each batch of files:
+
+```sh
+bktest pool run --suite-slug my-suite --test-runner vitest --result-path tmp/vitest-result.json --upload-results
+```
+
+If the Buildkite test collector uploads your results, omit `--upload-results`. Configure both the JSON reporter and the Buildkite reporter in Vitest, and set the test and retry commands without `--reporter` options so they use your configured reporters:
+
+```sh
+export BUILDKITE_TEST_ENGINE_TEST_CMD="npx vitest run {{testExamples}} --outputFile {{resultPath}}"
+export BUILDKITE_TEST_ENGINE_RETRY_CMD="npx vitest run {{testExamples}} --testNamePattern '{{testNamePattern}}' --outputFile {{resultPath}}"
+```
+
+Vitest matches paths by substring, ignoring case. For example, `cart.test.js` also matches `shop/cart.test.js`. If Vitest runs tests outside the assigned batch, `bktest` marks the batch as errored. If the JSON report omits an assigned file, `bktest` marks that file's attempt as errored.
+
+Vitest's JSON report omits errors from hooks inside a `describe` block, such as an `afterAll` that throws. If that file's only failed tests are muted, or pass on retry, `bktest` can't tell that the hook failed and marks the file passed. Errors in top-level hooks mark the file's attempt as errored.
+
+To retry failed tests in the same worker, set `--local-retry-count`. `bktest` runs only the failed tests, in their own files, with this retry command:
+
+```sh
+npx vitest run {{testExamples}} --testNamePattern '{{testNamePattern}}' --reporter=default --reporter=json --outputFile {{resultPath}}
+```
+
+If you set `BUILDKITE_TEST_ENGINE_RETRY_CMD`, include `{{testExamples}}` so retries run only those files.
+
+To retry a failed file on any worker, set `--pool-retry-count` on `bktest pool plan`. This reruns the whole file, including tests that passed. Vitest pools don't support `--split-by-example` or a persistent runner after `--`.

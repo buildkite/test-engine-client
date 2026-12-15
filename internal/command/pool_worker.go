@@ -54,6 +54,18 @@ type poolSource struct {
 	starts          chan batchStart
 	cancel          context.CancelFunc
 	leaseLog        *log.Logger
+	// runner is this source's index among the job's runnerCount runners.
+	runner, runnerCount int
+	// prefetchSlot limits a job with several runners to one early prefetched
+	// lease at a time. Nil leaves prefetching unlimited.
+	prefetchSlot chan struct{}
+	// stopJob stops the job's other runners. A Scheduler or accounting error
+	// calls it, but a stop caused by this source's runner doesn't, so the
+	// others keep running their leases. Nil stops only this source.
+	stopJob func()
+	// runnerExited is set once the runner process has returned, so stops
+	// that follow it don't stop the job.
+	runnerExited bool
 	// connected is closed once a runner can take batches. Leases wait for it,
 	// so a runner that never starts doesn't hold tests other workers could
 	// run. Nil doesn't wait.
@@ -158,10 +170,10 @@ func (s *poolSource) Undispatchable(_ runnerexec.Batch, err error) {
 	s.mu.Lock()
 	s.undispatchable = true
 	s.mu.Unlock()
-	s.stop(err)
+	s.halt(err)
 }
 func (s *poolSource) Accepted(_ runnerexec.Batch, result runnerexec.Result) { s.results <- result }
-func (s *poolSource) Unresolved(_ runnerexec.Batch, err error)              { s.stop(err) }
+func (s *poolSource) Unresolved(_ runnerexec.Batch, err error)              { s.halt(err) }
 func (s *poolSource) Connected() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -186,7 +198,21 @@ func (s *poolSource) Terminating() {
 	s.mu.Unlock()
 	s.cancel()
 }
+
+// stop stops this source for a Scheduler or accounting error, and the job's
+// other runners too unless this source's runner had already stopped it.
 func (s *poolSource) stop(err error) {
+	s.mu.Lock()
+	first := s.err == nil && !s.runnerExited
+	s.mu.Unlock()
+	s.halt(err)
+	if first && s.stopJob != nil {
+		s.stopJob()
+	}
+}
+
+// halt stops only this source, such as when its runner fails.
+func (s *poolSource) halt(err error) {
 	s.mu.Lock()
 	s.err = errors.Join(s.err, err)
 	s.pending = nil
@@ -419,6 +445,8 @@ type leasePrefetch struct {
 	acquiring chan prefetchResult
 	next      *poolLease
 	idle      *time.Timer
+	// slot is set while this prefetch holds its job's prefetch slot.
+	slot bool
 }
 
 type prefetchResult struct {
@@ -482,6 +510,32 @@ func (p *leasePrefetch) schedule(s *poolSource, lease *poolLease, started time.T
 		timeUntilPrefetch.Round(time.Millisecond), estimate, pace, predictedRuntime.Round(time.Millisecond), headroom.Round(time.Millisecond), leaseRequestAllowance.Round(time.Millisecond))
 }
 
+// startEarly prefetches before the current lease finishes, unless another of
+// the job's runners already holds an early prefetched lease. The lease is then
+// prefetched alongside completing the current one instead.
+func (p *leasePrefetch) startEarly(ctx context.Context, s *poolSource, client poolScheduler, poolID string) {
+	if s.prefetchSlot != nil {
+		select {
+		case s.prefetchSlot <- struct{}{}:
+			p.slot = true
+		default:
+			p.due.Stop()
+			p.due = nil
+			debug.Printf("Skipped early prefetch: another runner holds this job's prefetched lease")
+			return
+		}
+	}
+	p.start(ctx, s, client, poolID)
+}
+
+// releaseSlot lets another of the job's runners prefetch early.
+func (p *leasePrefetch) releaseSlot(s *poolSource) {
+	if p.slot {
+		<-s.prefetchSlot
+		p.slot = false
+	}
+}
+
 func (p *leasePrefetch) start(ctx context.Context, s *poolSource, client poolScheduler, poolID string) {
 	if p.due != nil {
 		p.due.Stop()
@@ -506,8 +560,10 @@ func (p *leasePrefetch) receive(s *poolSource, r prefetchResult) {
 	switch {
 	case r.err != nil:
 		// The ordinary request after accounting reports persistent failures.
+		p.releaseSlot(s)
 		debug.Printf("Lease prefetch failed: %v", r.err)
 	case r.lease == nil:
+		p.releaseSlot(s)
 		s.lastAcquireDuration = r.latency
 		debug.Printf("Lease prefetch returned no lease (state=%s)", r.state)
 	default:
@@ -534,6 +590,8 @@ func (p *leasePrefetch) finish(s *poolSource, client poolScheduler, poolID strin
 		s.releaseUnused(client, poolID, p.next, "current lease stopped")
 		p.next = nil
 	}
+	// The prefetched lease becomes the current one, so it no longer waits.
+	p.releaseSlot(s)
 	return p.next
 }
 
@@ -573,6 +631,7 @@ func (s *poolSource) executeLease(ctx context.Context, client poolScheduler, poo
 	s.current = lease
 	s.dispatched = false
 	s.undispatchable = false
+	lease.ExpiresAt = lease.expires
 	s.mu.Unlock()
 	prefetch := &leasePrefetch{}
 	// Deferred first so it runs after the current lease is accounted.
@@ -694,7 +753,7 @@ func (s *poolSource) executeLease(ctx context.Context, client poolScheduler, poo
 					prefetch.schedule(s, lease, started)
 				}
 			case <-timerC(prefetch.due):
-				prefetch.start(ctx, s, client, pool.ID)
+				prefetch.startEarly(ctx, s, client, pool.ID)
 			case r := <-prefetch.acquiring:
 				prefetch.receive(s, r)
 			case <-timerC(prefetch.idle):
@@ -708,6 +767,7 @@ func (s *poolSource) executeLease(ctx context.Context, client poolScheduler, poo
 				// lease's results meanwhile so it is accounted before it expires.
 				idle := prefetch.next
 				prefetch.idle, prefetch.next = nil, nil
+				prefetch.releaseSlot(s)
 				s.releasing.Go(func() {
 					s.releaseUnused(client, pool.ID, idle, fmt.Sprintf("current lease still running after %s", prefetchMaxIdle))
 				})

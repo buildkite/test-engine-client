@@ -195,13 +195,10 @@ func parseJestBatchReport(data []byte) (ParsedReport, error) {
 	var parsed ParsedReport
 	seen := map[string]int{}
 	for _, file := range *report.TestResults {
-		path := file.FileName
-		if filepath.IsAbs(path) {
-			if path, err = filepath.Rel(workDir, path); err != nil {
-				return ParsedReport{}, fmt.Errorf("failed to get relative path of test file: %w", err)
-			}
+		path, err := jestBatchPath(workDir, file.FileName)
+		if err != nil {
+			return ParsedReport{}, err
 		}
-		path = strings.TrimPrefix(filepath.ToSlash(path), "./")
 		if path == "" {
 			return ParsedReport{}, fmt.Errorf("jest test file has no name")
 		}
@@ -254,6 +251,18 @@ func parseJestBatchReport(data []byte) (ParsedReport, error) {
 		parsed.ErrorsOutsideTests = true
 	}
 	return parsed, nil
+}
+
+// jestBatchPath returns a reported test file's path relative to workDir, as
+// pool batches lease it.
+func jestBatchPath(workDir, path string) (string, error) {
+	if filepath.IsAbs(path) {
+		var err error
+		if path, err = filepath.Rel(workDir, path); err != nil {
+			return "", fmt.Errorf("failed to get relative path of test file: %w", err)
+		}
+	}
+	return strings.TrimPrefix(filepath.ToSlash(path), "./"), nil
 }
 
 // OmitNotRunJestTests removes the tests that didn't run from a Jest or Vitest

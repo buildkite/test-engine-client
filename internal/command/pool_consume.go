@@ -22,6 +22,10 @@ import (
 // bktec run default, it only runs the files of the lease's failed tests.
 const jestPoolRetryCommand = "npx jest --runTestsByPath {{testExamples}} --testNamePattern '{{testNamePattern}}' --json --testLocationInResults --outputFile {{resultPath}}"
 
+// vitestPoolRetryCommand, like jestPoolRetryCommand, only runs the files of the
+// lease's failed tests.
+const vitestPoolRetryCommand = "npx vitest run {{testExamples}} --testNamePattern '{{testNamePattern}}' --reporter=default --reporter=json --outputFile {{resultPath}}"
+
 // poolCommandStopTimeout is how long a test command has to exit after SIGINT
 // before it is killed, like pool exec's default runner shutdown timeout.
 var poolCommandStopTimeout = 90 * time.Second
@@ -33,6 +37,9 @@ var poolCommandStopTimeout = 90 * time.Second
 func PoolConsume(ctx context.Context, cfg *config.Config, files string, retries int) error {
 	if cfg.TestRunner == "jest" && cfg.RetryCommand == "" {
 		cfg.RetryCommand = jestPoolRetryCommand
+	}
+	if cfg.TestRunner == "vitest" && cfg.RetryCommand == "" {
+		cfg.RetryCommand = vitestPoolRetryCommand
 	}
 	testRunner, err := runner.DetectRunner(cfg)
 	if err != nil {
@@ -119,6 +126,10 @@ func consumeBatches(ctx context.Context, source *poolSource, run func(ctx contex
 // the batch report. Failures without a usable report are errored results.
 func runPoolCommand(ctx context.Context, testRunner runner.TestRunner, batch runnerexec.Batch, retry bool) runnerexec.Result {
 	format := testRunner.ResultFormat()
+	if _, vitest := testRunner.(runner.Vitest); vitest {
+		// Uploads use jest-json, but Vitest must account for every leased file.
+		format = "vitest-json"
+	}
 	_, pytest := testRunner.(runner.Pytest)
 	if pytest {
 		// pytest's ResultFormat is for uploads, and is empty when
@@ -151,6 +162,10 @@ func runPoolCommand(ctx context.Context, testRunner runner.TestRunner, batch run
 			return errored("%s exited with %v without a report: %v", testRunner.Name(), exitErr, err)
 		}
 		return errored("%s did not write a report: %v", testRunner.Name(), err)
+	}
+	if v, ok := testRunner.(runner.Vitest); ok {
+		// An unreadable report errors the batch when its result is absorbed.
+		_ = v.RecordRetryNames(report)
 	}
 	// Like bktec run, pytest exiting other than for failed tests, such as when
 	// it's interrupted, is an error even if the report has failed tests.
