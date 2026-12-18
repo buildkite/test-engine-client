@@ -32,13 +32,18 @@ func printRow(runners []runner.TestRunner, featureName string, featureValueFunc 
 
 func main() {
 	runnerConfig := runner.RunnerConfig{
-		TestCommand: "foo",
+		TestCommand:     "foo",
+		TestFilePattern: "**/*",
 	}
 
-	// NewCustom() and NewPytest() method signatures are incompatible with the
-	// other runners, drop the second return value
-	custom, _ := runner.NewCustom(runnerConfig)
-	pytest, _ := runner.NewPytest(runnerConfig)
+	custom, err := runner.NewCustom(runnerConfig)
+	if err != nil {
+		panic(err)
+	}
+	pytest, err := runner.NewPytest(runnerConfig)
+	if err != nil {
+		panic(err)
+	}
 
 	runners := []runner.TestRunner{
 		runner.NewRspec(runnerConfig),

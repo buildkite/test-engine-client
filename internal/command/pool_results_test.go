@@ -189,7 +189,7 @@ func TestPoolSummaryReportsOnlyFinalFailuresAndErroredAttempts(t *testing.T) {
 	source.recordSettled(r)
 	source.recordSettled(r) // replayed/repeated batches must not duplicate output
 	var output bytes.Buffer
-	printPoolSummary(&output, source)
+	printPoolSummary(&output, []*poolSource{source}, errors.New("pool failed"))
 	got := output.String()
 	for _, want := range []string{
 		"+++ ========== Buildkite Test Engine Pool Summary ==========",

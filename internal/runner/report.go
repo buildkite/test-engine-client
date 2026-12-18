@@ -3,55 +3,42 @@ package runner
 import (
 	"fmt"
 
-	"github.com/buildkite/test-engine-client/v3/internal/plan"
+	"github.com/buildkite/test-engine-client/v3/internal/runnerplugin"
+	"github.com/buildkite/test-engine-client/v3/internal/runners"
 )
 
-// ReportedTest is a native result mapped to a bktec test case. Parsers normalize
-// identities to match the selectors sent to the Scheduler. Selector identifies
-// the file or selector that produced the test; Location is an alternate file:line
-// identity when the runnable TestCase.Path uses a framework ID.
-type ReportedTest struct {
-	TestCase plan.TestCase
-	Status   TestStatus
-	Selector string
-	Location string
+type ReportedTest = runnerplugin.BatchTest
+type ParsedReport = runnerplugin.ParseBatchReportResponse
+
+// Persistent runners identify reports by format, independently of the
+// configured test command and the format used for uploads.
+var batchReportRunners = map[string]string{
+	"rspec-json":      "rspec",
+	"jest-json":       "jest",
+	"vitest-json":     "vitest",
+	"playwright-json": "playwright",
+	"pytest-json":     "pytest",
+	"pytest-junit":    "pytest",
 }
 
-type ParsedReport struct {
-	Tests []ReportedTest
-	// ErrorsOutsideTests reports an error the report can't attribute to a file,
-	// so it applies to every test in the batch.
-	ErrorsOutsideTests bool
-	// ErroredFiles lists files that failed outside their tests, for example
-	// because they didn't load. Only those files' tests are affected.
-	ErroredFiles []string
-	// ErroredFilesStoppedRun reports that the runner ran no tests because
-	// ErroredFiles failed to load, as Playwright does. When they are all files
-	// of the batch, the batch's other tests can run again without them.
-	ErroredFilesStoppedRun bool
-	// UnselectedTests reports that the runner also runs tests outside the files
-	// it was given, such as Playwright's setup projects. Those tests are ignored
-	// unless one fails, which errors the batch.
-	UnselectedTests bool
-}
-
-// ParseNativeReport selects the runner's parser using the reported format.
-// A completed protocol envelope only means the runner produced a report.
 func ParseNativeReport(format string, data []byte) (ParsedReport, error) {
-	switch format {
-	case "rspec-json":
-		return parseRSpecBatchReport(data)
-	case "jest-json":
-		return parseJestBatchReport(data)
-	case "vitest-json":
-		return parseVitestBatchReport(data)
-	case "playwright-json":
-		return parsePlaywrightBatchReport(data)
-	case "pytest-json":
-		return parsePytestJSONBatchReport(data)
-	case "pytest-junit":
-		return parsePytestJUnitBatchReport(data)
-	default:
+	name, ok := batchReportRunners[format]
+	if !ok {
 		return ParsedReport{}, fmt.Errorf("unsupported runner report format %q", format)
+	}
+	parser := runners.Builtin[name]().(runnerplugin.BatchReportParser)
+	return parser.ParseBatchReport(runnerplugin.ParseBatchReportRequest{Format: format, Data: data})
+}
+
+func (p *PluginRunner) MultiProcessRunner() (MultiProcessRunner, bool) {
+	processes, ok := p.newHandler().(MultiProcessRunner)
+	return processes, ok
+}
+
+// RecordRetryNames keeps the original suite boundaries for pool retries,
+// which don't go through Run and InterpretAttempt.
+func (p *PluginRunner) RecordRetryNames(data []byte) {
+	if h, ok := p.newHandler().(runnerplugin.RetryNameRecorder); ok {
+		_ = h.RecordRetryNames(p.info.RetryNames, data)
 	}
 }

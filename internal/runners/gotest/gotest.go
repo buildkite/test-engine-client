@@ -1,35 +1,37 @@
-package runner
+// Package gotest is the runner plugin for go test.
+package gotest
 
 import (
 	"bufio"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/buildkite/test-engine-client/v3/internal/debug"
-	"github.com/buildkite/test-engine-client/v3/internal/plan"
+	"github.com/buildkite/test-engine-client/v3/internal/runnerplugin"
 	"github.com/kballard/go-shellquote"
 )
 
-type GoTest struct {
-	RunnerConfig
-	resultFormat string
-}
+type handler struct{}
+
+// New returns the go test handler.
+func New() runnerplugin.Handler { return handler{} }
+
+var (
+	_ runnerplugin.TargetDiscoverer   = handler{}
+	_ runnerplugin.AttemptInterpreter = handler{}
+)
 
 const (
 	goTestResultFormatJUnit   = "junit"
 	goTestResultFormatGoJSONL = "go-jsonl"
 )
 
-// Compile-time check that GoTest implements TestRunner
-var _ TestRunner = (*GoTest)(nil)
-
-func NewGoTest(c RunnerConfig) GoTest {
+func (handler) Configure(request runnerplugin.ConfigureRequest) (runnerplugin.ConfigureResponse, error) {
+	c := request.Config
 	if c.TestCommand == "" {
 		c.TestCommand = "gotestsum --jsonfile={{resultPath}} {{packages}}"
 	}
@@ -38,36 +40,29 @@ func NewGoTest(c RunnerConfig) GoTest {
 		c.RetryTestCommand = c.TestCommand
 	}
 
-	resultFormat := goTestResultFormatJUnit
+	return runnerplugin.ConfigureResponse{
+		Name:   "gotest",
+		Config: c,
+		Features: runnerplugin.Features{
+			SplitByFile:     false,
+			SplitByExample:  false,
+			SplitBySelector: true,
+			FilterTestFiles: false,
+			FilterTestByTag: false,
+			AutoRetry:       true,
+			Mute:            true,
+			Skip:            false,
+		},
+		ResultFormat: resultFormat(c),
+	}, nil
+}
+
+// resultFormat is the format of the report the test command writes.
+func resultFormat(c runnerplugin.Config) string {
 	if commandProducesGoJSONL(c.TestCommand) {
-		resultFormat = goTestResultFormatGoJSONL
+		return goTestResultFormatGoJSONL
 	}
-
-	return GoTest{
-		RunnerConfig: c,
-		resultFormat: resultFormat,
-	}
-}
-
-func (g GoTest) SupportedFeatures() SupportedFeatures {
-	return SupportedFeatures{
-		SplitByFile:     false,
-		SplitByExample:  false,
-		SplitBySelector: true,
-		FilterTestFiles: false,
-		FilterTestByTag: false,
-		AutoRetry:       true,
-		Mute:            true,
-		Skip:            false,
-	}
-}
-
-func (g GoTest) Name() string {
-	return "gotest"
-}
-
-func (g GoTest) ResultFormat() string {
-	return g.resultFormat
+	return goTestResultFormatJUnit
 }
 
 func commandProducesGoJSONL(command string) bool {
@@ -78,64 +73,57 @@ func commandProducesGoJSONL(command string) bool {
 	return isGoTestJSONCommand(args) || goJSONLFileArg(args) != ""
 }
 
-// Run executes the configured command for the specified packages.
-func (g GoTest) Run(result *RunResult, testCases []plan.TestCase, retry bool) error {
-	cmd, err := BuildCommand(g, testCases, retry)
+// PrepareAttempt returns the configured command for the specified packages.
+// When the command is `go test -json`, its stdout is the report.
+func (handler) PrepareAttempt(request runnerplugin.PrepareAttemptRequest) (runnerplugin.PrepareAttemptResponse, error) {
+	args, err := commandNameAndArgs(request.Config, request.TestCases, request.Retry)
 	if err != nil {
-		return err
+		return runnerplugin.PrepareAttemptResponse{}, err
 	}
+	response := runnerplugin.PrepareAttemptResponse{Argv: args}
+	if capturesGoJSONLStdout(request.Config, args) {
+		response.StdoutPath = request.Config.ResultPath
+	}
+	return response, nil
+}
 
-	cmdErr := g.runCommand(cmd)
+// InterpretAttempt reads the report of the configured command.
+func (handler) InterpretAttempt(request runnerplugin.InterpretAttemptRequest) (runnerplugin.InterpretAttemptResponse, error) {
+	var response runnerplugin.InterpretAttemptResponse
 
 	// go test output does not differentiate build fail or test fail. They both return 1
 	// What is even more bizarre is that even when go test failed on compilation, it will still generate an output xml
 	// file that says "TestMain" failed..
-	if exitError := new(exec.ExitError); errors.As(cmdErr, &exitError) && exitError.ExitCode() != 1 {
-		return cmdErr
+	if exitCode := request.ExitCode; exitCode != 0 && exitCode != 1 {
+		return response, nil
 	}
 
-	if parseErr := g.parseResults(result); parseErr != nil {
-		fmt.Printf("Buildkite Test Engine Client: Failed to read Go test output, tests will not be retried: %v\n", parseErr)
+	if parseErr := parseResults(&response, request.Config); parseErr != nil {
 		// We don't want to fail the build if we fail to parse the report,
-		// therefore we return the command error (which can be nil), instead of the parse error.
-		return cmdErr
+		// therefore the attempt's error stays the command error (which can be nil), instead of the parse error.
+		response.Messages = append(response.Messages, fmt.Sprintf("Buildkite Test Engine Client: Failed to read Go test output, tests will not be retried: %v", parseErr))
 	}
 
-	// Return any command error after processing the report
-	return cmdErr
+	return response, nil
 }
 
-func (g GoTest) runCommand(cmd *exec.Cmd) error {
-	if !g.capturesGoJSONLStdout(cmd.Args) {
-		return runAndForwardSignal(cmd)
-	}
-
-	file, err := os.Create(g.ResultPath)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	return runAndForwardSignalWithOutput(cmd, io.MultiWriter(os.Stdout, file), os.Stderr)
+func capturesGoJSONLStdout(c runnerplugin.Config, args []string) bool {
+	return resultFormat(c) == goTestResultFormatGoJSONL && isGoTestJSONCommand(args) && goJSONLFileArg(args) == ""
 }
 
-func (g GoTest) capturesGoJSONLStdout(args []string) bool {
-	return g.resultFormat == goTestResultFormatGoJSONL && isGoTestJSONCommand(args) && goJSONLFileArg(args) == ""
-}
-
-func (g GoTest) parseResults(result *RunResult) error {
-	switch g.resultFormat {
+func parseResults(response *runnerplugin.InterpretAttemptResponse, c runnerplugin.Config) error {
+	switch format := resultFormat(c); format {
 	case goTestResultFormatJUnit:
-		return g.parseJUnitResults(result)
+		return parseJUnitResults(response, c.ResultPath)
 	case goTestResultFormatGoJSONL:
-		return g.parseGoJSONLResults(result)
+		return parseGoJSONLResults(response, c.ResultPath)
 	default:
-		return fmt.Errorf("unsupported Go test result format %q", g.resultFormat)
+		return fmt.Errorf("unsupported Go test result format %q", format)
 	}
 }
 
-func (g GoTest) parseJUnitResults(result *RunResult) error {
-	testResults, parseErr := loadAndParseJUnitXML(g.ResultPath)
+func parseJUnitResults(response *runnerplugin.InterpretAttemptResponse, resultPath string) error {
+	testResults, parseErr := runnerplugin.ReadJUnitXML(resultPath)
 	if parseErr != nil {
 		return parseErr
 	}
@@ -150,17 +138,20 @@ func (g GoTest) parseJUnitResults(result *RunResult) error {
 		// would silently drop it from the retry command, allowing the build
 		// failure to go unnoticed.
 		if isBuildFailure(test) {
-			result.error = fmt.Errorf("go test failed to build %s", test.SuiteName)
+			response.RunError = fmt.Errorf("go test failed to build %s", test.SuiteName)
 			continue
 		}
 
-		result.RecordTestResult(plan.TestCase{
-			Format: plan.TestCaseFormatExample,
-			Scope:  test.Classname,
-			Name:   test.Name,
-			// This is the special thing about go test support.
-			Path: test.Classname,
-		}, test.Result)
+		response.Tests = append(response.Tests, runnerplugin.TestResult{
+			TestCase: runnerplugin.TestCase{
+				Format: runnerplugin.FormatExample,
+				Scope:  test.Classname,
+				Name:   test.Name,
+				// This is the special thing about go test support.
+				Path: test.Classname,
+			},
+			Status: test.Result,
+		})
 	}
 
 	return nil
@@ -174,8 +165,8 @@ type goJSONLTestEvent struct {
 	FailedBuild string `json:"FailedBuild"`
 }
 
-func (g GoTest) parseGoJSONLResults(result *RunResult) error {
-	events, err := loadGoJSONLTestEvents(g.ResultPath)
+func parseGoJSONLResults(response *runnerplugin.InterpretAttemptResponse, resultPath string) error {
+	events, err := loadGoJSONLTestEvents(resultPath)
 	if err != nil {
 		return err
 	}
@@ -184,8 +175,8 @@ func (g GoTest) parseGoJSONLResults(result *RunResult) error {
 	packageFailed := map[string]bool{}
 	packageBuildFailed := map[string]bool{}
 	packageHasFailedTest := map[string]bool{}
-	testStatuses := map[string]TestStatus{}
-	testCases := map[string]plan.TestCase{}
+	testStatuses := map[string]runnerplugin.TestStatus{}
+	testCases := map[string]runnerplugin.TestCase{}
 
 	for _, event := range events {
 		if event.Package == "" {
@@ -210,14 +201,14 @@ func (g GoTest) parseGoJSONLResults(result *RunResult) error {
 		}
 
 		key := event.Package + "/" + event.Test
-		if testStatuses[key] != TestStatusFailed {
+		if testStatuses[key] != runnerplugin.StatusFailed {
 			testStatuses[key] = status
 		}
-		if status == TestStatusFailed {
+		if status == runnerplugin.StatusFailed {
 			packageHasFailedTest[event.Package] = true
 		}
-		testCases[key] = plan.TestCase{
-			Format: plan.TestCaseFormatExample,
+		testCases[key] = runnerplugin.TestCase{
+			Format: runnerplugin.FormatExample,
 			Scope:  event.Package,
 			Name:   event.Test,
 			Path:   event.Package,
@@ -225,22 +216,25 @@ func (g GoTest) parseGoJSONLResults(result *RunResult) error {
 	}
 
 	for key, testCase := range testCases {
-		result.RecordTestResult(testCase, testStatuses[key])
+		response.Tests = append(response.Tests, runnerplugin.TestResult{TestCase: testCase, Status: testStatuses[key]})
 	}
 
 	for pkg := range packageFailed {
 		if packageBuildFailed[pkg] || strings.Contains(packageOutputs[pkg], "[build failed]") {
-			result.error = fmt.Errorf("go test failed to build %s", pkg)
+			response.RunError = fmt.Errorf("go test failed to build %s", pkg)
 			continue
 		}
 
 		if !packageHasFailedTest[pkg] {
-			result.RecordTestResult(plan.TestCase{
-				Format: plan.TestCaseFormatExample,
-				Scope:  pkg,
-				Name:   "TestMain",
-				Path:   pkg,
-			}, TestStatusFailed)
+			response.Tests = append(response.Tests, runnerplugin.TestResult{
+				TestCase: runnerplugin.TestCase{
+					Format: runnerplugin.FormatExample,
+					Scope:  pkg,
+					Name:   "TestMain",
+					Path:   pkg,
+				},
+				Status: runnerplugin.StatusFailed,
+			})
 		}
 	}
 
@@ -279,16 +273,16 @@ func loadGoJSONLTestEvents(path string) ([]goJSONLTestEvent, error) {
 	return events, nil
 }
 
-func goJSONLActionStatus(action string) (TestStatus, bool) {
+func goJSONLActionStatus(action string) (runnerplugin.TestStatus, bool) {
 	switch action {
 	case "pass":
-		return TestStatusPassed, true
+		return runnerplugin.StatusPassed, true
 	case "fail":
-		return TestStatusFailed, true
+		return runnerplugin.StatusFailed, true
 	case "skip":
-		return TestStatusSkipped, true
+		return runnerplugin.StatusSkipped, true
 	default:
-		return TestStatusUnknown, false
+		return runnerplugin.StatusUnknown, false
 	}
 }
 
@@ -297,14 +291,14 @@ func goJSONLActionStatus(action string) (TestStatus, bool) {
 // empty classname signature is also produced by package-level failures such as
 // a crashing TestMain or a test timeout, so the failure content is checked for
 // the "[build failed]" marker to identify build failures specifically.
-func isBuildFailure(test JUnitXMLTestCase) bool {
+func isBuildFailure(test runnerplugin.JUnitTestCase) bool {
 	return test.Name == "TestMain" &&
 		test.Classname == "" &&
 		test.Failure != nil &&
 		strings.Contains(test.Failure.Content, "[build failed]")
 }
 
-// DiscoverTestTargets discovers the Go packages that contain tests and returns
+// DiscoverTargets discovers the Go packages that contain tests and returns
 // their import paths to be used as discovery targets.
 //
 // "File" does not exist as a first level concept in Go projects, so a package
@@ -315,16 +309,17 @@ func isBuildFailure(test JUnitXMLTestCase) bool {
 // test files (_test.go). Packages with zero tests would otherwise be sent to the
 // test plan API as split units that run no tests, taking up a bin packing slot
 // for nothing.
-func (g GoTest) DiscoverTestTargets() ([]string, error) {
-	debug.Println("Discovering Go packages with tests using `go list`")
+func (handler) DiscoverTargets(request runnerplugin.DiscoverTargetsRequest) (runnerplugin.DiscoverTargetsResponse, error) {
+	var response runnerplugin.DiscoverTargetsResponse
+	debug.Printf("Discovering Go packages with tests using `go list`")
 	cmd := exec.Command("go", "list", "-f", "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}", "./...")
 	output, err := cmd.Output()
 	if err != nil {
 		// Handle stderr for better error messages
 		if ee, ok := err.(*exec.ExitError); ok {
-			return nil, fmt.Errorf("go list failed: %w\nstderr:\n%s", err, string(ee.Stderr))
+			return response, fmt.Errorf("go list failed: %w\nstderr:\n%s", err, string(ee.Stderr))
 		}
-		return nil, fmt.Errorf("failed to run go list: %w", err)
+		return response, fmt.Errorf("failed to run go list: %w", err)
 	}
 	packages := strings.Split(strings.TrimSpace(string(output)), "\n")
 	// Packages without tests produce an empty line in the output, so filter them out.
@@ -334,21 +329,25 @@ func (g GoTest) DiscoverTestTargets() ([]string, error) {
 			validPackages = append(validPackages, pkg)
 		}
 	}
-	debug.Println("Discovered", len(validPackages), "packages with tests")
+	debug.Printf("Discovered %d packages with tests", len(validPackages))
 	if len(validPackages) == 0 {
-		return nil, fmt.Errorf("no Go packages with tests found using `go list`")
+		return response, fmt.Errorf("no Go packages with tests found using `go list`")
 	}
-	return validPackages, nil
+	response.Targets = validPackages
+	return response, nil
 }
-func (g GoTest) CommandNameAndArgs(testCases []plan.TestCase, retry bool) (string, []string, error) {
-	packages, err := g.getPackages(testCases)
+
+// commandNameAndArgs returns the words of the test command for the packages
+// of the test cases.
+func commandNameAndArgs(c runnerplugin.Config, testCases []runnerplugin.TestCase, retry bool) ([]string, error) {
+	packages, err := getPackages(testCases)
 	if err != nil {
-		return "", []string{}, fmt.Errorf("failed to generate test package list: %w", err)
+		return nil, fmt.Errorf("failed to generate test package list: %w", err)
 	}
 
-	cmd := g.TestCommand
+	cmd := c.TestCommand
 	if retry {
-		cmd = g.RetryTestCommand
+		cmd = c.RetryTestCommand
 	}
 
 	concatenatedPackages := strings.Join(packages, " ")
@@ -359,15 +358,9 @@ func (g GoTest) CommandNameAndArgs(testCases []plan.TestCase, retry bool) (strin
 		cmd = cmd + " " + concatenatedPackages
 	}
 
-	cmd = strings.Replace(cmd, "{{resultPath}}", g.ResultPath, 1)
+	cmd = strings.Replace(cmd, "{{resultPath}}", c.ResultPath, 1)
 
-	args, err := shellquote.Split(cmd)
-
-	if err != nil {
-		return "", []string{}, err
-	}
-
-	return args[0], args[1:], nil
+	return shellquote.Split(cmd)
 }
 
 func hasGoTestJSONArg(args []string) bool {
@@ -396,7 +389,7 @@ func isGoTestJSONCommand(args []string) bool {
 }
 
 // Pluck unique packages from test cases
-func (g GoTest) getPackages(testCases []plan.TestCase) ([]string, error) {
+func getPackages(testCases []runnerplugin.TestCase) ([]string, error) {
 	packages := make([]string, 0, len(testCases))
 
 	packagesSeen := map[string]bool{}
@@ -414,13 +407,13 @@ func (g GoTest) getPackages(testCases []plan.TestCase) ([]string, error) {
 		// The likelihood of this is very low
 		return nil, fmt.Errorf("unable to extract package names from test plan")
 	}
-	debug.Printf("Packages: %v\n", packages)
+	debug.Printf("Packages: %v", packages)
 
 	return packages, nil
 }
 
-func packageFromTestCase(tc plan.TestCase) string {
-	if tc.Format == plan.TestCaseFormatSelector && tc.Value != "" {
+func packageFromTestCase(tc runnerplugin.TestCase) string {
+	if tc.Format == runnerplugin.FormatSelector && tc.Value != "" {
 		return tc.Value
 	}
 	if tc.Value != "" && tc.Path == "" {

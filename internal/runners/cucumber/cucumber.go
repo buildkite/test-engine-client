@@ -1,4 +1,11 @@
-package runner
+// Package cucumber is the runner plugin for Cucumber (Ruby implementation).
+// It follows very similar behaviour to the RSpec runner. We rely on the JSON formatter
+// so users MUST include `--format json --out {{resultPath}}` in their custom commands.
+//
+// We treat every Scenario as an individual test case. A scenario is considered failed
+// if any step in it failed or has undefined status. "pending" and "skipped" are
+// mapped to skipped.
+package cucumber
 
 import (
 	"encoding/json"
@@ -9,23 +16,22 @@ import (
 	"strings"
 
 	"github.com/buildkite/test-engine-client/v3/internal/debug"
-	"github.com/buildkite/test-engine-client/v3/internal/plan"
+	"github.com/buildkite/test-engine-client/v3/internal/runnerplugin"
 	"github.com/kballard/go-shellquote"
 )
 
-// Cucumber implements TestRunner for Cucumber (Ruby implementation).
-// It follows very similar behaviour to the RSpec runner. We rely on the JSON formatter
-// so users MUST include `--format json --out {{resultPath}}` in their custom commands.
-//
-// We treat every Scenario as an individual test case. A scenario is considered failed
-// if any step in it failed or has undefined status. "pending" and "skipped" are
-// mapped to TestStatusSkipped.
+type handler struct{}
 
-type Cucumber struct {
-	RunnerConfig
-}
+// New returns the Cucumber handler.
+func New() runnerplugin.Handler { return handler{} }
 
-func NewCucumber(c RunnerConfig) Cucumber {
+var (
+	_ runnerplugin.ExampleDiscoverer  = handler{}
+	_ runnerplugin.AttemptInterpreter = handler{}
+)
+
+func (handler) Configure(request runnerplugin.ConfigureRequest) (runnerplugin.ConfigureResponse, error) {
+	c := request.Config
 	if c.TestCommand == "" {
 		// The pretty formatter gives a nice progress bar in the console, the JSON formatter is required for bktec.
 		c.TestCommand = "cucumber --format pretty --format json --out {{resultPath}} {{testExamples}}"
@@ -39,66 +45,35 @@ func NewCucumber(c RunnerConfig) Cucumber {
 		c.RetryTestCommand = c.TestCommand
 	}
 
-	return Cucumber{
-		RunnerConfig: c,
-	}
+	return runnerplugin.ConfigureResponse{
+		Name:   "Cucumber",
+		Config: c,
+		Features: runnerplugin.Features{
+			SplitByFile:     true,
+			SplitByExample:  true,
+			FilterTestFiles: true,
+			FilterTestByTag: false,
+			AutoRetry:       true,
+			Mute:            true,
+			Skip:            true,
+			SplitBySelector: true,
+		},
+		ResultFormat: "cucumber-json",
+	}, nil
 }
 
-func (c Cucumber) SupportedFeatures() SupportedFeatures {
-	return SupportedFeatures{
-		SplitByFile:     true,
-		SplitByExample:  true,
-		FilterTestFiles: true,
-		FilterTestByTag: false,
-		AutoRetry:       true,
-		Mute:            true,
-		Skip:            true,
-		SplitBySelector: true,
-	}
-}
-
-func (c Cucumber) Name() string {
-	return "Cucumber"
-}
-
-func (c Cucumber) ResultFormat() string {
-	return "cucumber-json"
-}
-
-// DiscoverTestTargets returns feature files based on include / exclude pattern.
-func (c Cucumber) DiscoverTestTargets() ([]string, error) {
-	debug.Println("Discovering test files with include pattern:", c.TestFilePattern, "exclude pattern:", c.TestFileExcludePattern)
-	files, err := discoverTestFiles(c.TestFilePattern, c.TestFileExcludePattern)
-	debug.Println("Discovered", len(files), "files")
-
-	if err != nil {
-		return nil, err
-	}
-
-	if len(files) == 0 {
-		return nil, fmt.Errorf("no files found with pattern %q and exclude pattern %q", c.TestFilePattern, c.TestFileExcludePattern)
-	}
-
-	return files, nil
-}
-
-// Run executes the Cucumber command and records results.
-func (c Cucumber) Run(result *RunResult, testCases []plan.TestCase, retry bool) error {
-	cmd, err := BuildCommand(c, testCases, retry)
-	if err != nil {
-		return err
-	}
-
-	cmdErr := runAndForwardSignal(cmd)
+// InterpretAttempt records the results of the Cucumber command.
+func (handler) InterpretAttempt(request runnerplugin.InterpretAttemptRequest) (runnerplugin.InterpretAttemptResponse, error) {
+	var response runnerplugin.InterpretAttemptResponse
 
 	// Cucumber exits with a non-zero status code when there are test failures,
 	// so we should always attempt to parse the report even if the command returns an error.
-	report, parseErr := c.ParseReport(c.ResultPath)
+	report, parseErr := ParseReport(request.Config.ResultPath)
 	if parseErr != nil {
-		fmt.Printf("Buildkite Test Engine Client: Failed to read Cucumber JSON output, tests will not be retried: %v", parseErr)
 		// We don't want to fail the build if we fail to parse the report,
-		// therefore we return the command error (which can be nil), instead of the parse error.
-		return cmdErr
+		// therefore the attempt's error stays the command error (which can be nil), instead of the parse error.
+		response.Messages = append(response.Messages, fmt.Sprintf("Buildkite Test Engine Client: Failed to read Cucumber JSON output, tests will not be retried: %v", parseErr))
+		return response, nil
 	}
 
 	// Iterate scenarios.
@@ -108,42 +83,38 @@ func (c Cucumber) Run(result *RunResult, testCases []plan.TestCase, retry bool) 
 				continue
 			}
 			status := scenario.AggregatedStatus()
-			var testStatus TestStatus
+			var testStatus runnerplugin.TestStatus
 			switch status {
 			case "failed", "undefined", "errored":
-				testStatus = TestStatusFailed
+				testStatus = runnerplugin.StatusFailed
 			case "passed":
-				testStatus = TestStatusPassed
+				testStatus = runnerplugin.StatusPassed
 			case "pending", "skipped" /* cucumber-js uses skipped */ :
-				testStatus = TestStatusSkipped
+				testStatus = runnerplugin.StatusSkipped
 			default:
-				testStatus = TestStatusUnknown
+				testStatus = runnerplugin.StatusUnknown
 			}
 
 			fileLinePath := fmt.Sprintf("%s:%d", feature.URI, scenario.Line)
-			testCaseForResult := plan.TestCase{
+			testCaseForResult := runnerplugin.TestCase{
 				Identifier: fileLinePath, // Use file:line as the primary identifier
 				Name:       scenario.Name,
 				Scope:      feature.Name,
 				Path:       fileLinePath,
 			}
 
-			result.RecordTestResult(testCaseForResult, testStatus)
+			response.Tests = append(response.Tests, runnerplugin.TestResult{TestCase: testCaseForResult, Status: testStatus})
 		}
 	}
 
-	// Return any command error after processing the report
-	return cmdErr
+	return response, nil
 }
 
-// CucumberFeature and CucumberElement structs would be defined, likely in a separate parser file.
-// For brevity, they are assumed here.
-
-// mapScenarioToTestCase maps a Cucumber scenario (element) to a plan.TestCase
-func mapScenarioToTestCase(featureName string, featureURI string, scenario CucumberElement) plan.TestCase {
+// mapScenarioToTestCase maps a Cucumber scenario (element) to a test case
+func mapScenarioToTestCase(featureName string, featureURI string, scenario Element) runnerplugin.TestCase {
 	// Cucumber scenarios are identified by file_path:line_number
 	identifier := fmt.Sprintf("%s:%d", featureURI, scenario.Line)
-	return plan.TestCase{
+	return runnerplugin.TestCase{
 		Path:       identifier,
 		Scope:      featureName,
 		Name:       scenario.Name,
@@ -151,16 +122,18 @@ func mapScenarioToTestCase(featureName string, featureURI string, scenario Cucum
 	}
 }
 
-// GetExamples returns an array of test scenarios within the given feature files.
-func (c Cucumber) GetExamples(files []string) ([]plan.TestCase, error) {
+// DiscoverExamples returns an array of test scenarios within the given feature files.
+func (handler) DiscoverExamples(request runnerplugin.DiscoverExamplesRequest) (runnerplugin.DiscoverExamplesResponse, error) {
+	response := runnerplugin.DiscoverExamplesResponse{TestCases: []runnerplugin.TestCase{}}
+	files := request.Files
 	if len(files) == 0 {
-		return []plan.TestCase{}, nil
+		return response, nil
 	}
 
 	// Create a temporary file to store the JSON output of the cucumber dry run.
 	f, err := os.CreateTemp("", "cucumber-dry-run-*.json")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create temporary file for cucumber dry run: %w", err)
+		return response, fmt.Errorf("failed to create temporary file for cucumber dry run: %w", err)
 	}
 	debug.Printf("Created temp file for cucumber dry run: %s", f.Name())
 
@@ -175,11 +148,12 @@ func (c Cucumber) GetExamples(files []string) ([]plan.TestCase, error) {
 		}
 	}()
 
-	testCases := testCasesFromPaths(files)
-	cmdName, _, err := c.CommandNameAndArgs(testCases, false)
+	// Only the command's name is used: the dry run has its own arguments.
+	words, err := commandWords(request.Config, runnerplugin.TestCasesFromPaths(files), false)
 	if err != nil {
-		return nil, err
+		return response, err
 	}
+	cmdName := words[0]
 
 	dryRunArgs := append(
 		[]string{"--dry-run", "--format", "json", "--out", f.Name(), "--format", "progress"},
@@ -188,22 +162,21 @@ func (c Cucumber) GetExamples(files []string) ([]plan.TestCase, error) {
 
 	debug.Printf("Running `%s %s` for dry run", cmdName, strings.Join(dryRunArgs, " "))
 
+	// #nosec G204 -- the test command is configured by the bktest user.
 	output, err := exec.Command(cmdName, dryRunArgs...).CombinedOutput()
 	if err != nil {
-		return []plan.TestCase{}, fmt.Errorf("failed to run Cucumber dry run: %s", output)
+		return response, fmt.Errorf("failed to run Cucumber dry run: %s", output)
 	}
 
-	dryRunReport, parseErr := parseCucumberDryRunJSONOutput(f.Name()) // Use parser from cucumber_result_parser.go
+	dryRunReport, parseErr := parseDryRunJSONOutput(f.Name()) // Use parser from result_parser.go
 	if parseErr != nil {
-		return nil, fmt.Errorf("failed to parse cucumber dry run JSON report from %s: %w", f.Name(), parseErr)
+		return response, fmt.Errorf("failed to parse cucumber dry run JSON report from %s: %w", f.Name(), parseErr)
 	}
-
-	testCases = nil
 
 	for _, feature := range dryRunReport {
 		for _, scenario := range feature.Elements {
 			if scenario.Type == "scenario" { // Only include scenarios, not scenario outlines directly (examples are handled differently)
-				testCases = append(testCases, mapScenarioToTestCase(feature.Name, feature.URI, scenario))
+				response.TestCases = append(response.TestCases, mapScenarioToTestCase(feature.Name, feature.URI, scenario))
 			} else if scenario.Type == "scenario_outline" && scenario.Keyword == "Scenario Outline" {
 				// Scenario outlines themselves aren't runnable directly by path:line of the outline.
 				// Cucumber expands them into concrete scenarios based on their Examples tables.
@@ -217,12 +190,17 @@ func (c Cucumber) GetExamples(files []string) ([]plan.TestCase, error) {
 		}
 	}
 
-	return testCases, nil
+	return response, nil
 }
 
-// CommandNameAndArgs replaces placeholders and returns command + args.
-func (c Cucumber) CommandNameAndArgs(testCases []plan.TestCase, retry bool) (string, []string, error) {
-	testPaths := pathsFromTestCases(testCases)
+// PrepareAttempt replaces placeholders and returns command + args.
+func (handler) PrepareAttempt(request runnerplugin.PrepareAttemptRequest) (runnerplugin.PrepareAttemptResponse, error) {
+	words, err := commandWords(request.Config, request.TestCases, request.Retry)
+	return runnerplugin.PrepareAttemptResponse{Argv: words}, err
+}
+
+func commandWords(c runnerplugin.Config, testCases []runnerplugin.TestCase, retry bool) ([]string, error) {
+	testPaths := runnerplugin.Paths(testCases)
 
 	cmd := c.TestCommand
 	if retry {
@@ -231,7 +209,7 @@ func (c Cucumber) CommandNameAndArgs(testCases []plan.TestCase, retry bool) (str
 
 	words, err := shellquote.Split(cmd)
 	if err != nil {
-		return "", []string{}, err
+		return nil, err
 	}
 
 	idx := slices.Index(words, "{{testExamples}}")
@@ -246,14 +224,15 @@ func (c Cucumber) CommandNameAndArgs(testCases []plan.TestCase, retry bool) (str
 		words = slices.Replace(words, idx, idx+1, c.ResultPath)
 	}
 
-	return words[0], words[1:], nil
+	return words, nil
 }
 
 // ---------------- Report parsing -------------------
-// ParseReport now uses CucumberFeature from cucumber_result_parser.go
+// ParseReport uses Feature from result_parser.go
 
-func (c Cucumber) ParseReport(path string) ([]CucumberFeature, error) {
-	var report []CucumberFeature
+// ParseReport reads the Cucumber JSON report at path.
+func ParseReport(path string) ([]Feature, error) {
+	var report []Feature
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read cucumber output: %v", err)

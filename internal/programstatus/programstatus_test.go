@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"regexp"
 	"testing"
 
 	"github.com/buildkite/osc7501"
@@ -71,12 +73,34 @@ func TestReporterLifecycle(t *testing.T) {
 			r.Working("later")
 
 			want := []osc7501.Report{
-				{State: "working", ID: "bktest/run", App: App, Progress: -1, Msg: "Running tests"},
-				tt.want,
+				{State: "working", ID: r.id, App: App, Progress: -1, Msg: "Running tests"},
 			}
-			want[1].ID, want[1].App, want[1].Progress = "bktest/run", App, -1
+			if tt.err != nil {
+				want = append(want, osc7501.Report{State: "idle", ID: r.id, App: App, Progress: -1})
+			}
+			tt.want.ID, tt.want.App, tt.want.Progress = r.id, App, -1
+			want = append(want, tt.want)
 			if diff := cmp.Diff(want, scan(t, out.Bytes())); diff != "" {
 				t.Errorf("reports (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestRunParentID(t *testing.T) {
+	defer func() { std = nil }()
+	for _, id := range []string{"bktest/run", "bktest/pool/run", "bktest/pool/exec", "bktest/pool/consume"} {
+		t.Run(id, func(t *testing.T) {
+			t.Setenv("BUILDKITE_PROGRAM_STATUS", "true")
+			t.Setenv("BKTEST_PROGRAM_STATUS_PARENT_ID", "")
+			Init(id)
+			parent := os.Getenv("BKTEST_PROGRAM_STATUS_PARENT_ID")
+			if parent != std.id || !regexp.MustCompile("^"+id+"/[0-9a-f]{32}$").MatchString(parent) {
+				t.Errorf("parent ID = %q, reporter ID = %q", parent, std.id)
+			}
+			Init(id)
+			if os.Getenv("BKTEST_PROGRAM_STATUS_PARENT_ID") == parent {
+				t.Errorf("second run reused %q", parent)
 			}
 		})
 	}
@@ -90,8 +114,8 @@ func TestReporterInterrupted(t *testing.T) {
 	r.Finish(errors.New("later"), "")
 
 	want := []osc7501.Report{
-		{State: "working", ID: "bktest/run", App: App, Progress: -1, Msg: "Running tests"},
-		{State: "idle", ID: "bktest/run", App: App, Progress: -1},
+		{State: "working", ID: r.id, App: App, Progress: -1, Msg: "Running tests"},
+		{State: "idle", ID: r.id, App: App, Progress: -1},
 	}
 	if diff := cmp.Diff(want, scan(t, out.Bytes())); diff != "" {
 		t.Errorf("reports (-want +got):\n%s", diff)

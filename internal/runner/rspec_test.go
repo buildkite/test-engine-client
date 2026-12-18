@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/buildkite/test-engine-client/v3/internal/plan"
+	rspecrunner "github.com/buildkite/test-engine-client/v3/internal/runners/rspec"
 	"github.com/google/go-cmp/cmp"
 	"github.com/kballard/go-shellquote"
 	"github.com/stretchr/testify/assert"
@@ -28,7 +29,7 @@ func TestNewRspec(t *testing.T) {
 				TestFilePattern:        "spec/**/*_spec.rb",
 				TestFileExcludePattern: "",
 				RetryTestCommand:       "bundle exec rspec --format progress --format json --out {{resultPath}} {{testExamples}}",
-				locationPrefix:         "./",
+				LocationPrefix:         "./",
 			},
 		},
 		// custom
@@ -38,14 +39,14 @@ func TestNewRspec(t *testing.T) {
 				TestFilePattern:        "spec/models/**/*_spec.rb",
 				TestFileExcludePattern: "spec/features/**/*_spec.rb",
 				RetryTestCommand:       "bin/rspec --fail-fast {{testExamples}}",
-				locationPrefix:         "my/project",
+				LocationPrefix:         "my/project",
 			},
 			want: RunnerConfig{
 				TestCommand:            "bin/rspec --format documentation {{testExamples}} --format json --out {{resultPath}}",
 				TestFilePattern:        "spec/models/**/*_spec.rb",
 				TestFileExcludePattern: "spec/features/**/*_spec.rb",
 				RetryTestCommand:       "bin/rspec --fail-fast {{testExamples}}",
-				locationPrefix:         "my/project",
+				LocationPrefix:         "my/project",
 			},
 		},
 		// RetryTestCommand fallback to TestCommand
@@ -58,14 +59,14 @@ func TestNewRspec(t *testing.T) {
 				TestFilePattern:        "spec/**/*_spec.rb",
 				TestFileExcludePattern: "",
 				RetryTestCommand:       "bundle exec --format json --out out.json {{testExamples}}",
-				locationPrefix:         "./",
+				LocationPrefix:         "./",
 			},
 		},
 	}
 
 	for _, c := range cases {
 		got := NewRspec(c.input)
-		if diff := cmp.Diff(got.RunnerConfig, c.want, cmp.AllowUnexported(RunnerConfig{})); diff != "" {
+		if diff := cmp.Diff(got.info.Config, c.want); diff != "" {
 			t.Errorf("NewRspec(%v) diff (-got +want):\n%s", c.input, diff)
 		}
 	}
@@ -78,7 +79,7 @@ func TestRspecRun(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		os.Remove(rspec.ResultPath)
+		os.Remove(rspec.ResultFilePath())
 	})
 
 	testCases := []plan.TestCase{
@@ -147,7 +148,7 @@ end
 	failed := result.FailedTests()
 	require.Len(t, failed, 1)
 	require.NoError(t, rspec.Run(result, failed, true))
-	report, err := rspec.ParseReport(rspec.ResultPath)
+	report, err := rspecrunner.ReadReport(rspec.ResultFilePath())
 	require.NoError(t, err)
 	require.Len(t, report.Examples, 1)
 	require.Equal(t, failed[0].Identifier, report.Examples[0].ID)
@@ -163,7 +164,7 @@ func TestRspecRun_TestFailedWithResultFile(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		os.Remove(rspec.ResultPath)
+		os.Remove(rspec.ResultFilePath())
 	})
 
 	testCases := []plan.TestCase{
@@ -199,7 +200,7 @@ func TestRspecRun_TestFailedWithoutResultFile(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		os.Remove(rspec.ResultPath)
+		os.Remove(rspec.ResultFilePath())
 	})
 
 	testCases := []plan.TestCase{
@@ -223,7 +224,7 @@ func TestRspecRun_TestSkipped(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		os.Remove(rspec.ResultPath)
+		os.Remove(rspec.ResultFilePath())
 	})
 
 	testCases := []plan.TestCase{
@@ -250,7 +251,7 @@ func TestRspecRun_TestExit(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		os.Remove(rspec.ResultPath)
+		os.Remove(rspec.ResultFilePath())
 	})
 
 	testCases := []plan.TestCase{
@@ -274,7 +275,7 @@ func TestRspecRun_ErrorOutsideOfExamples(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		os.Remove(rspec.ResultPath)
+		os.Remove(rspec.ResultFilePath())
 	})
 
 	testCases := []plan.TestCase{
@@ -346,7 +347,7 @@ func TestRspecCommandNameAndArgs_WithPlaceholder(t *testing.T) {
 	}
 
 	wantName := "bin/rspec"
-	wantArgs := []string{"--options", "spec/models/user_spec.rb", "spec/models/billing_spec.rb", "--out", rspec.ResultPath}
+	wantArgs := []string{"--options", "spec/models/user_spec.rb", "spec/models/billing_spec.rb", "--out", rspec.ResultFilePath()}
 
 	if diff := cmp.Diff(gotName, wantName); diff != "" {
 		t.Errorf("commandNameAndArgs(%v, %q) diff (-got +want):\n%s", testCases, testCommand, diff)
@@ -542,23 +543,5 @@ func TestParseNativeRSpecReport(t *testing.T) {
 	}
 	if _, err := ParseNativeReport("not-rspec-json", []byte(`{"examples":[],"summary":{"example_count":0}}`)); err == nil {
 		t.Fatal("unsupported report format accepted")
-	}
-}
-
-func TestRspecExamplePrimarySelector(t *testing.T) {
-	for _, tc := range []struct {
-		name, id, filePath, want string
-	}{
-		{"shared example", "./spec/specs_with_shared_examples_spec.rb[1:1:1]", "./spec/shared_examples.rb", "./spec/specs_with_shared_examples_spec.rb"},
-		{"ordinary example", "./spec/a_spec.rb[1:2]", "./spec/a_spec.rb", "./spec/a_spec.rb"},
-		{"bracket in filename", "./spec/a[variant]_spec.rb[1:2]", "./spec/a[variant]_spec.rb", "./spec/a[variant]_spec.rb"},
-		{"missing id", "", "./spec/a_spec.rb", "./spec/a_spec.rb"},
-		{"invalid id", "./spec/a_spec.rb[not-a-location]", "./spec/a_spec.rb", "./spec/a_spec.rb"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := (RspecExample{ID: tc.id, FilePath: tc.filePath}).PrimarySelector(); got != tc.want {
-				t.Fatalf("primary selector=%q, want %q", got, tc.want)
-			}
-		})
 	}
 }

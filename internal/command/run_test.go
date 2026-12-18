@@ -21,6 +21,7 @@ import (
 	"github.com/buildkite/test-engine-client/v3/internal/git"
 	"github.com/buildkite/test-engine-client/v3/internal/otlprelay"
 	"github.com/buildkite/test-engine-client/v3/internal/plan"
+	"github.com/buildkite/test-engine-client/v3/internal/programstatus"
 	"github.com/buildkite/test-engine-client/v3/internal/runner"
 	"github.com/buildkite/test-engine-client/v3/internal/version"
 	"github.com/google/go-cmp/cmp"
@@ -29,6 +30,44 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 )
+
+// Job logs combine the report on stdout with status records on stderr.
+func captureJobLog(t *testing.T, command string) string {
+	t.Helper()
+	output, err := os.CreateTemp(t.TempDir(), "log")
+	require.NoError(t, err)
+	t.Setenv("BUILDKITE_PROGRAM_STATUS", "true")
+	t.Setenv("BKTEST_PROGRAM_STATUS_PARENT_ID", "")
+	stdout, stderr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = output, output
+	programstatus.Init(command)
+	t.Cleanup(func() {
+		os.Stdout, os.Stderr = stdout, stderr
+		output.Close()
+		t.Setenv("BUILDKITE_PROGRAM_STATUS", "false")
+		programstatus.Init(command)
+	})
+	return output.Name()
+}
+
+func TestFailureRangeEndsBeforeSkippedTests(t *testing.T) {
+	logPath := captureJobLog(t, "bktest/run")
+	result := runner.NewRunResult(nil)
+	result.RecordTestResult(testCase("one"), runner.TestStatusFailed)
+	result.RecordTestResult(testCase("two"), runner.TestStatusFailed)
+	result.RecordTestResult(testCase("three"), runner.TestStatusSkipped)
+	err := errors.New("exit status 1")
+	programstatus.Working("Running tests")
+	printReport(*result, nil, "RSpec", err, runStatusMessage(*result, err))
+	programstatus.Finish(err, "")
+
+	data, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "state=idle")
+	assert.Equal(t, 1, bytes.Count(data, []byte("state=error")))
+	parent := os.Getenv("BKTEST_PROGRAM_STATUS_PARENT_ID")
+	assert.Regexp(t, `\+\+\+ Failed Tests:\n-  \w+\n-  \w+\x1b\]7501;state=error:id=`+parent+`:[^\n]+\n\n\+\+\+ Skipped by RSpec:`, string(data))
+}
 
 func TestStartOTLPRelayWiresTestEnvironmentAndOIDCForwarding(t *testing.T) {
 	t.Setenv("BUILDKITE_ANALYTICS_KEY", "custom-run-key")
@@ -276,7 +315,7 @@ func TestRunTestsWithRetry(t *testing.T) {
 	testResult, err := runTestsWithRetry(context.Background(), nil, &config.Config{}, testRunner, &testCases, maxRetries, []plan.TestCase{}, &timeline, true, false)
 
 	t.Cleanup(func() {
-		os.Remove(testRunner.ResultPath)
+		os.Remove(testRunner.ResultFilePath())
 	})
 
 	if err != nil {
@@ -320,7 +359,7 @@ func TestRunTestsWithRetry_TestPassedAfterRetry(t *testing.T) {
 	testResult, err := runTestsWithRetry(context.Background(), nil, &config.Config{}, testRunner, &testCases, maxRetries, []plan.TestCase{}, &timeline, true, false)
 
 	t.Cleanup(func() {
-		os.Remove(testRunner.ResultPath)
+		os.Remove(testRunner.ResultFilePath())
 	})
 
 	if err != nil {
@@ -607,7 +646,7 @@ func TestRunTestsWithRetry_TestFailedAfterRetry(t *testing.T) {
 	testResult, err := runTestsWithRetry(context.Background(), nil, &config.Config{}, testRunner, &testCases, maxRetries, []plan.TestCase{}, &timeline, true, false)
 
 	t.Cleanup(func() {
-		os.Remove(testRunner.ResultPath)
+		os.Remove(testRunner.ResultFilePath())
 	})
 
 	exitErr := new(exec.ExitError)
@@ -671,7 +710,7 @@ func TestRunTestsWithRetry_NoRetryForMutedTest(t *testing.T) {
 	testResult, err := runTestsWithRetry(context.Background(), nil, &config.Config{}, testRunner, &testCases, maxRetries, mutedTests, &timeline, false, false)
 
 	t.Cleanup(func() {
-		os.Remove(testRunner.ResultPath)
+		os.Remove(testRunner.ResultFilePath())
 	})
 
 	exitErr := new(exec.ExitError)
@@ -717,7 +756,7 @@ func TestRunTestsWithRetry_RetryForMutedTest(t *testing.T) {
 	testResult, err := runTestsWithRetry(context.Background(), nil, &config.Config{}, testRunner, &testCases, maxRetries, mutedTests, &timeline, true, false)
 
 	t.Cleanup(func() {
-		os.Remove(testRunner.ResultPath)
+		os.Remove(testRunner.ResultFilePath())
 	})
 
 	assert.Error(t, err)
@@ -828,7 +867,7 @@ func TestRunTestsWithRetry_RunResultError(t *testing.T) {
 	testResult, err := runTestsWithRetry(context.Background(), nil, &config.Config{}, testRunner, &testCases, maxRetries, []plan.TestCase{}, &timeline, true, false)
 
 	t.Cleanup(func() {
-		os.Remove(testRunner.ResultPath)
+		os.Remove(testRunner.ResultFilePath())
 	})
 
 	exitErr := new(exec.ExitError)
@@ -915,7 +954,7 @@ func TestRunTestsWithRetry_GoTestBuildFailed(t *testing.T) {
 
 func TestFetchOrCreateTestPlan(t *testing.T) {
 	files := []string{"apple"}
-	testRunner := runner.Rspec{}
+	testRunner := runner.NewRspec(runner.RunnerConfig{})
 
 	// mock server to return a test plan
 	response := `{
@@ -1018,7 +1057,7 @@ func TestFetchOrCreateTestPlanPlanningSummary(t *testing.T) {
 			client := api.NewClient(api.ClientConfig{ServerBaseURL: svr.URL})
 			getStderr := captureStderr(t)
 			printPlanningRequest(os.Stderr, cfg)
-			p, raw, err := fetchOrCreateTestPlan(context.Background(), client, cfg, []string{"apple", "banana"}, runner.Rspec{})
+			p, raw, err := fetchOrCreateTestPlan(context.Background(), client, cfg, []string{"apple", "banana"}, runner.NewRspec(runner.RunnerConfig{}))
 			stderr := getStderr()
 			if err != nil {
 				t.Fatal(err)
@@ -1098,7 +1137,7 @@ func requestMetadata(t *testing.T, body []byte) map[string]any {
 
 func TestFetchOrCreateTestPlan_CollectsGitMetadataWhenSelectionActive(t *testing.T) {
 	files := []string{"apple"}
-	testRunner := runner.Rspec{}
+	testRunner := runner.NewRspec(runner.RunnerConfig{})
 
 	svr, getBody := captureRequestBody(t)
 
@@ -1135,7 +1174,7 @@ func TestFetchOrCreateTestPlan_CollectsGitMetadataWhenSelectionActive(t *testing
 
 func TestFetchOrCreateTestPlan_NoGitMetadataWithoutSelection(t *testing.T) {
 	files := []string{"apple"}
-	testRunner := runner.Rspec{}
+	testRunner := runner.NewRspec(runner.RunnerConfig{})
 
 	svr, getBody := captureRequestBody(t)
 
@@ -1229,7 +1268,7 @@ func TestFetchOrCreateTestPlan_CachedPlan(t *testing.T) {
 	})
 
 	tests := []string{"banana"}
-	testRunner := runner.Rspec{}
+	testRunner := runner.NewRspec(runner.RunnerConfig{})
 
 	want := plan.TestPlan{
 		Tasks: map[string]*plan.Task{
@@ -1252,7 +1291,7 @@ func TestFetchOrCreateTestPlan_CachedPlan(t *testing.T) {
 
 func TestFetchOrCreateTestPlan_PlanError(t *testing.T) {
 	files := []string{"apple", "banana", "cherry", "mango"}
-	TestRunner := runner.Rspec{}
+	TestRunner := runner.NewRspec(runner.RunnerConfig{})
 
 	// mock server to return an error plan
 	response := `{
@@ -1315,7 +1354,7 @@ func TestFetchOrCreateTestPlan_ZeroMatchSelection(t *testing.T) {
 			cfg := config.Config{Parallelism: 2, Identifier: "identifier", ServerBaseURL: svr.URL}
 			apiClient := api.NewClient(api.ClientConfig{ServerBaseURL: cfg.ServerBaseURL})
 
-			got, raw, err := fetchOrCreateTestPlan(context.Background(), apiClient, &cfg, []string{"apple", "banana"}, runner.Rspec{})
+			got, raw, err := fetchOrCreateTestPlan(context.Background(), apiClient, &cfg, []string{"apple", "banana"}, runner.NewRspec(runner.RunnerConfig{}))
 			if err != nil {
 				t.Fatalf("fetchOrCreateTestPlan() error = %v", err)
 			}
@@ -1374,7 +1413,7 @@ func TestRun_ZeroMatchSelection(t *testing.T) {
 
 func TestFetchOrCreateTestPlan_InternalServerError(t *testing.T) {
 	files := []string{"red", "orange", "yellow", "green", "blue", "indigo", "violet"}
-	testRunner := runner.Rspec{}
+	testRunner := runner.NewRspec(runner.RunnerConfig{})
 
 	// mock server to return a 500 Internal Server Error
 	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1466,7 +1505,7 @@ func TestFetchOrCreateTestPlan_SelectorOptInFallbackUsesPathTasks(t *testing.T) 
 
 func TestFetchOrCreateTestPlan_BadRequest(t *testing.T) {
 	files := []string{"apple", "banana"}
-	testRunner := runner.Rspec{}
+	testRunner := runner.NewRspec(runner.RunnerConfig{})
 
 	// mock server to return 400 Bad Request with JSON body
 	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1504,7 +1543,7 @@ func TestFetchOrCreateTestPlan_BadRequest(t *testing.T) {
 
 func TestFetchOrCreateTestPlan_BillingError(t *testing.T) {
 	files := []string{"apple", "banana"}
-	testRunner := runner.Rspec{}
+	testRunner := runner.NewRspec(runner.RunnerConfig{})
 
 	// mock server to return 403 with a billing error
 	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1545,7 +1584,7 @@ func TestFetchOrCreateTestPlan_BillingError(t *testing.T) {
 
 func TestFetchOrCreateTestPlan_AuthError(t *testing.T) {
 	files := []string{"apple", "banana"}
-	testRunner := runner.Rspec{}
+	testRunner := runner.NewRspec(runner.RunnerConfig{})
 
 	// mock server to return 401 Unauthorized
 	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1582,7 +1621,7 @@ func TestFetchOrCreateTestPlan_AuthError(t *testing.T) {
 
 func TestFetchOrCreateTestPlan_ForbiddenError(t *testing.T) {
 	files := []string{"apple", "banana"}
-	testRunner := runner.Rspec{}
+	testRunner := runner.NewRspec(runner.RunnerConfig{})
 
 	// mock server to return 403 with a non-billing forbidden error
 	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1827,7 +1866,7 @@ func TestRunTestsWithRetry_UploadsResults(t *testing.T) {
 	}
 	apiClient := api.NewClient(api.ClientConfig{UploadBaseURL: uploadSvr.URL})
 
-	t.Cleanup(func() { os.Remove(testRunner.ResultPath) })
+	t.Cleanup(func() { os.Remove(testRunner.ResultFilePath()) })
 
 	_, err := runTestsWithRetry(context.Background(), apiClient, cfg, testRunner, &testCases, 0, []plan.TestCase{}, &timeline, true, false)
 	assert.NoError(t, err)
@@ -1857,7 +1896,7 @@ func TestRunTestsWithRetry_SkipsUploadWhenNoToken(t *testing.T) {
 		UploadToken:   "",
 	}
 
-	t.Cleanup(func() { os.Remove(testRunner.ResultPath) })
+	t.Cleanup(func() { os.Remove(testRunner.ResultFilePath()) })
 
 	_, err := runTestsWithRetry(context.Background(), nil, cfg, testRunner, &testCases, 0, []plan.TestCase{}, &timeline, true, false)
 	assert.NoError(t, err)
@@ -1885,7 +1924,7 @@ func TestRunTestsWithRetry_SkipsUploadWhenUploadResultsFalse(t *testing.T) {
 		UploadToken:   "test-token",
 	}
 
-	t.Cleanup(func() { os.Remove(testRunner.ResultPath) })
+	t.Cleanup(func() { os.Remove(testRunner.ResultFilePath()) })
 
 	_, err := runTestsWithRetry(context.Background(), nil, cfg, testRunner, &testCases, 0, []plan.TestCase{}, &timeline, true, false)
 	assert.NoError(t, err)
@@ -1914,7 +1953,7 @@ func TestRunTestsWithRetry_UploadErrorDoesNotFailBuild(t *testing.T) {
 	}
 	apiClient := api.NewClient(api.ClientConfig{UploadBaseURL: uploadSvr.URL})
 
-	t.Cleanup(func() { os.Remove(testRunner.ResultPath) })
+	t.Cleanup(func() { os.Remove(testRunner.ResultFilePath()) })
 
 	result, err := runTestsWithRetry(context.Background(), apiClient, cfg, testRunner, &testCases, 0, []plan.TestCase{}, &timeline, true, false)
 	assert.NoError(t, err)

@@ -252,18 +252,19 @@ func (s *poolSource) recordSettled(results *poolResults) {
 	}
 }
 
-func (s *poolSource) summary() ([]poolReportedTest, []api.LeaseAttempt) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	failed := make([]poolReportedTest, 0, len(s.reportedTests))
-	for _, test := range s.reportedTests {
-		if test.test.Status == runner.TestStatusFailed {
-			failed = append(failed, test)
+// poolSummary combines the results after all runners have stopped.
+func poolSummary(sources []*poolSource) ([]poolReportedTest, []api.LeaseAttempt) {
+	var failed []poolReportedTest
+	var errored []api.LeaseAttempt
+	for _, s := range sources {
+		for _, test := range s.reportedTests {
+			if test.test.Status == runner.TestStatusFailed {
+				failed = append(failed, test)
+			}
 		}
-	}
-	errored := make([]api.LeaseAttempt, 0, len(s.erroredWork))
-	for _, attempt := range s.erroredWork {
-		errored = append(errored, attempt)
+		for _, attempt := range s.erroredWork {
+			errored = append(errored, attempt)
+		}
 	}
 	slices.SortFunc(failed, func(a, b poolReportedTest) int {
 		if aExample, bExample := a.entry.Format == plan.TestCaseFormatExample, b.entry.Format == plan.TestCaseFormatExample; aExample != bExample {

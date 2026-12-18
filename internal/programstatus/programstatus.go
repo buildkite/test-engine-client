@@ -1,7 +1,7 @@
 // Package programstatus sends OSC 7501 program status reports, which tell a
 // terminal what bktest is doing: working, done, failed, or stopped.
 //
-// Each run of bktest reports one record, such as bktest/run, rather than the
+// Each run of bktest reports one record, such as bktest/run/<id>, rather than the
 // root record, so that a test runner reporting its own status in the same
 // terminal doesn't replace bktest's.
 //
@@ -9,6 +9,8 @@
 package programstatus
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"io"
 	"os"
 	"regexp"
@@ -29,12 +31,22 @@ type Reporter struct {
 	mu       sync.Mutex
 	r        *osc7501.Reporter
 	id       string
+	testRun  bool
 	finished bool
 }
 
-// New returns a Reporter that writes reports for the record id to w.
+// New gives each test run a unique record so a later run in the same job
+// can't replace its failures. Collectors use this record as their parent.
 func New(w io.Writer, id string) *Reporter {
-	return &Reporter{r: osc7501.NewReporter(w, App), id: id}
+	r := &Reporter{r: osc7501.NewReporter(w, App), id: id}
+	switch id {
+	case "bktest/run", "bktest/pool/run", "bktest/pool/exec", "bktest/pool/consume":
+		var nonce [16]byte
+		rand.Read(nonce[:])
+		r.id += "/" + hex.EncodeToString(nonce[:])
+		r.testRun = true
+	}
+	return r
 }
 
 // FromEnvironment returns a Reporter for the record id that writes to stderr
@@ -91,16 +103,16 @@ func (r *Reporter) Finish(err error, msg string) {
 			rep.Msg = Summary(err)
 		}
 	}
-	r.finish(rep)
+	r.finish(rep, false)
 }
 
 // Interrupted reports the record as idle, because the user stopped it. Only
 // the first of Finish and Interrupted reports.
 func (r *Reporter) Interrupted() {
-	r.finish(osc7501.Report{State: osc7501.StateIdle})
+	r.finish(osc7501.Report{State: osc7501.StateIdle}, false)
 }
 
-func (r *Reporter) finish(rep osc7501.Report) {
+func (r *Reporter) finish(rep osc7501.Report, onFailedTest bool) {
 	if r == nil {
 		return
 	}
@@ -110,6 +122,10 @@ func (r *Reporter) finish(rep osc7501.Report) {
 		return
 	}
 	r.finished = true
+	if rep.State == osc7501.StateError && r.testRun && !onFailedTest {
+		// Idle resets the working range without clearing collector errors.
+		_ = r.r.Idle(r.id)
+	}
 	rep.ID, rep.Progress = r.id, -1
 	_ = r.r.Report(rep)
 }
@@ -127,6 +143,15 @@ var std *Reporter
 // enabled. Call it once, before running a command.
 func Init(id string) {
 	std = FromEnvironment(id)
+	if std != nil && std.testRun {
+		_ = os.Setenv("BKTEST_PROGRAM_STATUS_PARENT_ID", std.id)
+	}
+}
+
+// FailedTests ends the working range on the last failed test, before its
+// newline. The job log clips the range to the start of the failure group.
+func FailedTests(msg string) {
+	std.finish(osc7501.Report{State: osc7501.StateError, Msg: msg}, true)
 }
 
 // Working reports bktest's record as running. See Reporter.Working.

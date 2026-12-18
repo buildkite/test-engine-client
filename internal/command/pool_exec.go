@@ -67,7 +67,7 @@ func multiProcessRunner(cfg *config.Config) (runner.MultiProcessRunner, error) {
 	if err != nil {
 		return nil, err
 	}
-	processes, ok := testRunner.(runner.MultiProcessRunner)
+	processes, ok := testRunner.MultiProcessRunner()
 	if !ok {
 		return nil, fmt.Errorf("--runner-count above 1 isn't supported for %s", cfg.TestRunner)
 	}
@@ -581,7 +581,7 @@ func runPool(ctx context.Context, client poolScheduler, pool api.Pool, retries, 
 // source: its own socket, session, lease, heartbeat and prefetch. They share
 // the client, its token and empty lease responses. A Scheduler or accounting
 // error stops them all; a runner crash stops only that runner.
-func runPoolRunners(ctx context.Context, client poolScheduler, pool api.Pool, retries, jobRetryCount, runners int, leases *log.Logger, run poolRunner, checkJob func(context.Context) (bool, error)) error {
+func runPoolRunners(ctx context.Context, client poolScheduler, pool api.Pool, retries, jobRetryCount, runners int, leases *log.Logger, run poolRunner, checkJob func(context.Context) (bool, error)) (result error) {
 	fmt.Println("+++ Buildkite Test Engine Client: Running tests")
 	programstatus.Working("Running tests")
 	workCtx, cancel := context.WithCancel(ctx)
@@ -625,13 +625,20 @@ func runPoolRunners(ctx context.Context, client poolScheduler, pool api.Pool, re
 	wg.Wait()
 	var err, sourceErr error
 	var passed, failed, errored int
+	// The Scheduler can confirm that local failures don't fail this job.
+	// Wait for that decision before marking the last failed test.
+	defer func() {
+		printPoolSummary(os.Stdout, sources, result)
+		if result == nil && (failed > 0 || errored > 0) {
+			fmt.Println("Test Scheduler confirmed no terminal failures for this worker.")
+		}
+	}()
 	for i, source := range sources {
 		err = errors.Join(err, runErrs[i])
 		sourceErr = errors.Join(sourceErr, source.err)
 		passed += source.passedAttempts
 		failed += source.failedAttempts
 		errored += source.erroredAttempts
-		printPoolSummary(os.Stdout, source)
 	}
 	outcome := sourceErr
 	if failed != 0 || errored != 0 {
@@ -654,9 +661,6 @@ func runPoolRunners(ctx context.Context, client poolScheduler, pool api.Pool, re
 			if participated {
 				return cli.Exit("This job participated in a terminal Test Scheduler failure.", 1)
 			}
-			if failed > 0 || errored > 0 {
-				fmt.Println("Test Scheduler confirmed no terminal failures for this worker.")
-			}
 			return nil
 		}
 		debug.Printf("Job failure API unavailable; using local attempt results")
@@ -667,33 +671,39 @@ func runPoolRunners(ctx context.Context, client poolScheduler, pool api.Pool, re
 	return errors.Join(err, outcome)
 }
 
-func printPoolSummary(w io.Writer, source *poolSource) {
-	failed, errored := source.summary()
+func printPoolSummary(w io.Writer, sources []*poolSource, result error) {
+	failed, errored := poolSummary(sources)
 	if len(failed) == 0 && len(errored) == 0 {
 		return
 	}
 	fmt.Fprintln(w, "+++ ========== Buildkite Test Engine Pool Summary ==========")
+	jobFailed := result != nil && !errors.Is(result, runnerexec.ErrInterrupted)
 	if len(failed) > 0 {
 		fmt.Fprintln(w, "❌ Failed Entries:")
 		entry := ""
 		examplesStarted := false
-		for _, test := range failed {
+		for i, test := range failed {
+			indent := ""
 			if test.entry.Format == plan.TestCaseFormatExample {
 				if !examplesStarted {
 					fmt.Fprintln(w)
 					examplesStarted = true
 				}
-				fmt.Fprintf(w, "- %s\n", reportedTestDescription(test.test))
-				continue
-			}
-			if next := attemptSelector(test.entry); next != entry {
-				if entry != "" {
-					fmt.Fprintln(w)
+			} else {
+				indent = "  "
+				if next := attemptSelector(test.entry); next != entry {
+					if entry != "" {
+						fmt.Fprintln(w)
+					}
+					entry = next
+					fmt.Fprintf(w, "- %s:\n", entry)
 				}
-				entry = next
-				fmt.Fprintf(w, "- %s:\n", entry)
 			}
-			fmt.Fprintf(w, "  - %s\n", reportedTestDescription(test.test))
+			fmt.Fprintf(w, "%s- %s", indent, reportedTestDescription(test.test))
+			if jobFailed && i == len(failed)-1 {
+				programstatus.FailedTests(programstatus.Summary(result))
+			}
+			fmt.Fprintln(w)
 		}
 	}
 	if len(errored) > 0 {
@@ -710,7 +720,11 @@ func printPoolSummary(w io.Writer, source *poolSource) {
 			}
 		}
 	}
-	fmt.Fprintln(w, "==========================================================")
+	if jobFailed && len(failed) == 0 {
+		fmt.Fprintln(w, "+++ Test run result")
+	} else {
+		fmt.Fprintln(w, "==========================================================")
+	}
 }
 
 func reportedTestDescription(test runner.ReportedTest) string {

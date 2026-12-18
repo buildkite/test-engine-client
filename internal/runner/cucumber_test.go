@@ -47,7 +47,7 @@ func TestNewCucumber(t *testing.T) {
 
 	for _, c := range cases {
 		got := NewCucumber(c.input)
-		if diff := cmp.Diff(got.RunnerConfig, c.want, cmp.AllowUnexported(RunnerConfig{})); diff != "" {
+		if diff := cmp.Diff(got.info.Config, c.want); diff != "" {
 			t.Errorf("NewCucumber(%v) diff (-got +want):\n%s", c.input, diff)
 		}
 	}
@@ -292,11 +292,11 @@ func TestCucumberRun_IndividualScenarios(t *testing.T) {
 	}
 
 	if result.Status() != RunStatusPassed {
-		jsonContent, readErr := os.ReadFile(cucumber.ResultPath)
+		jsonContent, readErr := os.ReadFile(cucumber.ResultFilePath())
 		if readErr != nil {
-			t.Logf("Failed to read %s: %v", cucumber.ResultPath, readErr)
+			t.Logf("Failed to read %s: %v", cucumber.ResultFilePath(), readErr)
 		} else {
-			t.Logf("Content of %s:\n%s", cucumber.ResultPath, string(jsonContent))
+			t.Logf("Content of %s:\n%s", cucumber.ResultFilePath(), string(jsonContent))
 		}
 		t.Errorf("Cucumber.Run() with individual scenarios RunResult.Status = %v, want %v", result.Status(), RunStatusPassed)
 	}
@@ -357,11 +357,11 @@ func TestCucumberRun_ScenarioStatuses(t *testing.T) {
 	// 3. Assert RunResult status and statistics
 	if result.Status() != RunStatusFailed {
 		// Log the JSON output if the overall status is not what we expect.
-		jsonContent, readErr := os.ReadFile(cucumberRunner.ResultPath)
+		jsonContent, readErr := os.ReadFile(cucumberRunner.ResultFilePath())
 		if readErr != nil {
-			t.Logf("Failed to read result file %s: %v", cucumberRunner.ResultPath, readErr)
+			t.Logf("Failed to read result file %s: %v", cucumberRunner.ResultFilePath(), readErr)
 		} else {
-			t.Logf("Content of result file %s:\n%s", cucumberRunner.ResultPath, string(jsonContent))
+			t.Logf("Content of result file %s:\n%s", cucumberRunner.ResultFilePath(), string(jsonContent))
 		}
 		t.Errorf("RunResult.Status() = %v, want %v", result.Status(), RunStatusFailed)
 	}

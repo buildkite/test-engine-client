@@ -1,9 +1,7 @@
 package runner
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
 	"slices"
 
 	"github.com/buildkite/test-engine-client/v3/internal/plan"
@@ -26,6 +24,9 @@ const (
 // RunResult is a struct to keep track the results of a test run.
 // It contains the logics to record test results, calculate the status of the run.
 type RunResult struct {
+	// Dependencies holds Jest receipts by absolute test path across local retries.
+	Dependencies map[string]*DependencyReceipt
+
 	// tests is a map containing individual test results.
 	tests map[string]*TestResult
 	// mutedTestLookup is a map containing the test identifiers of muted tests.
@@ -270,33 +271,4 @@ func (r *RunResult) Statistics() RunStatistics {
 	stat.Total = len(r.tests)
 
 	return *stat
-}
-
-// TestEngineTest represents a Test Engine test result object.
-// Some attributes such as `history` and `failure_reason` are omitted as they are not needed by bktec.
-// Ref: https://buildkite.com/docs/test-engine/importing-json#json-test-results-data-reference-test-result-objects
-//
-// Currently, only pytest and custom runner uses result from test collector.
-type TestEngineTest struct {
-	ID       string
-	Name     string
-	Scope    string
-	Location string
-	FileName string `json:"file_name,omitempty"`
-	Result   TestStatus
-	Tags     map[string]string `json:"tags,omitempty"`
-}
-
-func parseTestEngineTestResult(path string) ([]TestEngineTest, error) {
-	var results []TestEngineTest
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read json: %v", err)
-	}
-
-	if err := json.Unmarshal(data, &results); err != nil {
-		return nil, fmt.Errorf("failed to parse json: %v", err)
-	}
-
-	return results, nil
 }

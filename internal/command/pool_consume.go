@@ -124,21 +124,9 @@ func consumeBatches(ctx context.Context, source *poolSource, run func(ctx contex
 // runPoolCommand runs one batch with the runner's test command, or its retry
 // command when the batch retries failed tests, and returns its result file as
 // the batch report. Failures without a usable report are errored results.
-func runPoolCommand(ctx context.Context, testRunner runner.TestRunner, batch runnerexec.Batch, retry bool) runnerexec.Result {
-	format := testRunner.ResultFormat()
-	if _, vitest := testRunner.(runner.Vitest); vitest {
-		// Uploads use jest-json, but Vitest must account for every leased file.
-		format = "vitest-json"
-	}
-	_, pytest := testRunner.(runner.Pytest)
-	if pytest {
-		// pytest's ResultFormat is for uploads, and is empty when
-		// buildkite-test-collector uploads its JSON report itself.
-		format = "pytest-json"
-		if testRunner.ResultFormat() == "junit" {
-			format = "pytest-junit"
-		}
-	}
+func runPoolCommand(ctx context.Context, testRunner *runner.PluginRunner, batch runnerexec.Batch, retry bool) runnerexec.Result {
+	format := testRunner.BatchReportFormat()
+	pytest := format == "pytest-json" || format == "pytest-junit"
 	errored := func(message string, args ...any) runnerexec.Result {
 		fmt.Printf("Buildkite Test Engine Client: "+message+"\n", args...)
 		return runnerexec.Result{Status: "errored", ReportFormat: format}
@@ -163,10 +151,8 @@ func runPoolCommand(ctx context.Context, testRunner runner.TestRunner, batch run
 		}
 		return errored("%s did not write a report: %v", testRunner.Name(), err)
 	}
-	if v, ok := testRunner.(runner.Vitest); ok {
-		// An unreadable report errors the batch when its result is absorbed.
-		_ = v.RecordRetryNames(report)
-	}
+	// An unreadable report errors the batch when its result is absorbed.
+	testRunner.RecordRetryNames(report)
 	// Like bktec run, pytest exiting other than for failed tests, such as when
 	// it's interrupted, is an error even if the report has failed tests.
 	if exitCode := new(exec.ExitError); pytest && errors.As(exitErr, &exitCode) && exitCode.ExitCode() != 1 {

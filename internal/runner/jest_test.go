@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"syscall"
 	"testing"
 
 	"github.com/buildkite/test-engine-client/v3/internal/plan"
+	"github.com/buildkite/test-engine-client/v3/internal/runners/jest"
 	"github.com/google/go-cmp/cmp"
 	"github.com/kballard/go-shellquote"
 	"github.com/stretchr/testify/assert"
@@ -49,9 +51,56 @@ func TestNewJest(t *testing.T) {
 
 	for _, c := range cases {
 		got := NewJest(c.input)
-		if diff := cmp.Diff(got.RunnerConfig, c.want, cmp.AllowUnexported(RunnerConfig{})); diff != "" {
+		if diff := cmp.Diff(got.info.Config, c.want); diff != "" {
 			t.Errorf("NewJest(%v) diff (-got +want):\n%s", c.input, diff)
 		}
+	}
+}
+
+func TestJestRecordingRuntime(t *testing.T) {
+	changeCwd(t, "./testdata/jest")
+	root := t.TempDir()
+	collector := filepath.Join(root, "node_modules", "buildkite-test-collector", "jest")
+	if err := os.MkdirAll(collector, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{filepath.Join(collector, "runtime.js"), filepath.Join(collector, "dependencyRecorder.js"), filepath.Join(root, "custom.js")} {
+		if err := os.WriteFile(file, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := filepath.Join(root, "jest.config.js")
+	for _, tc := range []struct {
+		name, config, flags string
+		retry, inject       bool
+	}{
+		{"default", "{}", "", false, true},
+		{"retry", "{}", "", true, true},
+		{"dynamic runtime", `async () => ({runtime: './custom.js'})`, "", false, false},
+		{"mixed projects", `{projects: [{displayName:'a'}, {displayName:'b', runtime:'./custom.js'}]}`, "", false, false},
+		{"runtime flag", "{}", "--runtime ./custom.js", false, false},
+		{"invalid config", `unknown()`, "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("BUILDKITE_TEST_ENGINE_RECORD_DEPENDENCIES", "1")
+			if err := os.WriteFile(config, []byte("module.exports = "+tc.config), 0644); err != nil {
+				t.Fatal(err)
+			}
+			j := NewJest(RunnerConfig{ResultPath: "jest.json"})
+			extra := " --config " + shellquote.Join(config) + " " + tc.flags
+			j.info.Config.TestCommand += extra
+			j.info.Config.RetryTestCommand += extra
+			cmd, err := BuildCommand(j, []plan.TestCase{{Path: "a.spec.js", Name: "test"}}, tc.retry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const flag = "--runtime=buildkite-test-collector/jest/runtime"
+			if tc.inject {
+				assert.Contains(t, cmd.Args, flag)
+			} else {
+				assert.NotContains(t, cmd.Args, flag)
+			}
+		})
 	}
 }
 
@@ -64,7 +113,7 @@ func TestJestRun(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		os.Remove(jest.ResultPath)
+		os.Remove(jest.ResultFilePath())
 	})
 
 	testCases := []plan.TestCase{
@@ -96,7 +145,7 @@ func TestJestRun_Retry(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		os.Remove(jest.ResultPath)
+		os.Remove(jest.ResultFilePath())
 	})
 
 	testCases := []plan.TestCase{
@@ -124,7 +173,7 @@ func TestJestRun_Retry_WithTestFilePattern(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		os.Remove(jest.ResultPath)
+		os.Remove(jest.ResultFilePath())
 	})
 
 	testCases := []plan.TestCase{
@@ -152,7 +201,7 @@ func TestJestRun_TestFailed(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		os.Remove(jest.ResultPath)
+		os.Remove(jest.ResultFilePath())
 	})
 
 	testCases := []plan.TestCase{
@@ -190,7 +239,7 @@ func TestJestRun_TestSkipped(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		os.Remove(jest.ResultPath)
+		os.Remove(jest.ResultFilePath())
 	})
 
 	testCases := []plan.TestCase{
@@ -227,7 +276,7 @@ func TestJestRun_RuntimeError(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		os.Remove(jest.ResultPath)
+		os.Remove(jest.ResultFilePath())
 	})
 
 	testCases := []plan.TestCase{
@@ -271,7 +320,7 @@ func TestJestRun_TestTimeoutWithRetry(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		os.Remove(jest.ResultPath)
+		os.Remove(jest.ResultFilePath())
 	})
 
 	testCases := []plan.TestCase{
@@ -306,7 +355,7 @@ func TestJestRun_CommandFailed(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		os.Remove(jest.ResultPath)
+		os.Remove(jest.ResultFilePath())
 	})
 
 	testCases := []plan.TestCase{}
@@ -710,7 +759,7 @@ func TestOmitNotRunJestTests(t *testing.T) {
 		{"name":"/app/broken.test.js","status":"failed","message":"Cannot find module","assertionResults":[]}
 	]}`
 
-	got, err := OmitNotRunJestTests([]byte(report))
+	got, err := jest.OmitNotRunTests([]byte(report))
 	if err != nil {
 		t.Fatal(err)
 	}

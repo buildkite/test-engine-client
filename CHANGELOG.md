@@ -1,6 +1,10 @@
 # Changelog
 ## Unreleased
 
+## 3.10.0 - 2026-12-17
+- Highlight failed tests instead of skipped tests in Buildkite job logs and keep failures from separate `bktest` runs in the same job distinct.
+- Add experimental [Jest dependency recording](./docs/jest.md#record-dependencies), disabled by default. `bktest run` combines local records across attempts, keeping the final outcome and whether any attempt failed; this does not enable dependency-based test selection.
+
 ## 3.9.0 - 2026-12-15
 - Recover work from lost pool workers sooner by reducing the default lease lifetime from ten minutes to three. [Configure the lifetime](./docs/pool-run.md#choose-a-lease-lifetime) if workers need more time to recover from network interruptions.
 - Add `bktest pool run --runner-count` to run several pytest persistent runners in one job, such as one per CPU, each leasing its own tests. Pass the same `--runner-count` to `bktest pool plan` to size jobs for it. See [Use several CPUs in one job](./docs/pytest.md#use-several-cpus-in-one-job).
