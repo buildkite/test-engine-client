@@ -22,6 +22,7 @@ import (
 	"github.com/buildkite/test-engine-client/v3/internal/plan"
 	"github.com/buildkite/test-engine-client/v3/internal/programstatus"
 	"github.com/buildkite/test-engine-client/v3/internal/runner"
+	"github.com/buildkite/test-engine-client/v3/internal/runners/jest"
 	"github.com/buildkite/test-engine-client/v3/internal/version"
 	"github.com/olekukonko/tablewriter"
 	"github.com/urfave/cli/v3"
@@ -123,13 +124,13 @@ func Run(ctx context.Context, cfg *config.Config, testListFilename string) error
 	// the build can cascade to failing before this job actually exits.
 	promiseFailureIfNeeded(ctx, cfg, runResult)
 
-	printReport(runResult, testPlan.SkippedTests, testRunner.Name())
+	err = runOutcome(testRunner.Name(), runResult, runErr)
+	statusMsg := runStatusMessage(runResult, err)
+	printReport(runResult, testPlan.SkippedTests, testRunner.Name(), err, statusMsg)
 	if !testPlan.Fallback {
 		sendMetadata(ctx, apiClient, cfg, timeline, runResult.Statistics())
 	}
 
-	err = runOutcome(testRunner.Name(), runResult, runErr)
-	statusMsg := runStatusMessage(runResult, err)
 	if !assignedTests && err == nil {
 		statusMsg = "No tests to run"
 	}
@@ -415,7 +416,7 @@ func makePromiseFailureCommand(ctx context.Context, cfg *config.Config, exitStat
 	return cmd
 }
 
-func printReport(runResult runner.RunResult, testsSkippedByTestEngine []plan.TestCase, runnerName string) {
+func printReport(runResult runner.RunResult, testsSkippedByTestEngine []plan.TestCase, runnerName string, runErr error, statusMsg string) {
 	status := runResult.Status()
 	if status == runner.RunStatusUnknown {
 		return
@@ -423,6 +424,7 @@ func printReport(runResult runner.RunResult, testsSkippedByTestEngine []plan.Tes
 
 	fmt.Println("+++ ========== Buildkite Test Engine Report  ==========")
 
+	failedTests := runResult.FailedTests()
 	switch status {
 	case runner.RunStatusPassed:
 		if len(runResult.FailedMutedTests()) > 0 {
@@ -431,7 +433,7 @@ func printReport(runResult runner.RunResult, testsSkippedByTestEngine []plan.Tes
 			fmt.Println("✅ All tests passed.")
 		}
 	case runner.RunStatusFailed:
-		if len(runResult.FailedTests()) == 0 && len(runResult.NotRunTests()) > 0 {
+		if len(failedTests) == 0 && len(runResult.NotRunTests()) > 0 {
 			fmt.Println("❌ Some tests failed to run.")
 		} else {
 			fmt.Println("❌ Some tests failed.")
@@ -473,12 +475,15 @@ func printReport(runResult runner.RunResult, testsSkippedByTestEngine []plan.Tes
 			}
 		}
 
-		failedTests := runResult.FailedTests()
 		if len(failedTests) > 0 {
 			fmt.Println("")
 			fmt.Println("+++ Failed Tests:")
-			for _, failedTests := range runResult.FailedTests() {
-				fmt.Printf("- %s %s\n", failedTests.Scope, failedTests.Name)
+			for i, test := range failedTests {
+				fmt.Printf("- %s %s", test.Scope, test.Name)
+				if runErr != nil && i == len(failedTests)-1 {
+					programstatus.FailedTests(statusMsg)
+				}
+				fmt.Println()
 			}
 		}
 
@@ -517,7 +522,12 @@ func printReport(runResult runner.RunResult, testsSkippedByTestEngine []plan.Tes
 			fmt.Printf("- %s\n", file)
 		}
 	}
-	fmt.Println("===================================================")
+	// Keep the failure diagnostic out of the last group, often skipped tests.
+	if runErr != nil && len(failedTests) == 0 {
+		fmt.Println("+++ Test run result")
+	} else {
+		fmt.Println("===================================================")
+	}
 }
 
 func createTimestamp() string {
@@ -559,7 +569,7 @@ func omitNotRunTests(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	filtered, err := runner.OmitNotRunJestTests(data)
+	filtered, err := jest.OmitNotRunTests(data)
 	if err != nil {
 		return "", err
 	}
@@ -690,12 +700,15 @@ func runTestsWithRetry(ctx context.Context, apiClient *api.Client, cfg *config.C
 }
 
 func logSignalAndExit(name string, signal syscall.Signal) {
-	fmt.Printf("Buildkite Test Engine Client: %s was terminated with signal: %v\n", name, signal)
 	// SIGINT and SIGTERM stop a run, like interrupting pool run's runner.
-	if signal == syscall.SIGINT || signal == syscall.SIGTERM {
+	interrupted := signal == syscall.SIGINT || signal == syscall.SIGTERM
+	err := fmt.Errorf("%s was terminated with signal: %v", name, signal)
+	if !interrupted {
+		programstatus.Finish(err, "")
+	}
+	fmt.Printf("Buildkite Test Engine Client: %v\n", err)
+	if interrupted {
 		programstatus.Interrupted()
-	} else {
-		programstatus.Finish(fmt.Errorf("%s was terminated with signal: %v", name, signal), "")
 	}
 
 	// Exit with 128 + signal number, the standard convention.

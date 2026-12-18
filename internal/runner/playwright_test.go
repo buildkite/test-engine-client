@@ -50,7 +50,7 @@ func TestPlaywrightRun_TestFailed(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		os.Remove(playwright.ResultPath)
+		os.Remove(playwright.ResultFilePath())
 	})
 
 	testCases := []plan.TestCase{

@@ -6,44 +6,41 @@ import (
 	"github.com/buildkite/test-engine-client/v3/internal/config"
 )
 
-func DetectRunner(cfg *config.Config) (TestRunnerWithTargetDiscovery, error) {
-	runnerConfig := RunnerConfig{
-		TestRunner: cfg.TestRunner,
-
-		locationPrefix:         cfg.LocationPrefix,
+func DetectRunner(cfg *config.Config) (*PluginRunner, error) {
+	r, err := newBuiltin(cfg.TestRunner, RunnerConfig{
+		LocationPrefix:         cfg.LocationPrefix,
 		ResultPath:             cfg.ResultPath,
 		RetryTestCommand:       cfg.RetryCommand,
 		TagFilters:             cfg.TagFilters,
 		TestCommand:            cfg.TestCommand,
 		TestFileExcludePattern: cfg.TestFileExcludePattern,
 		TestFilePattern:        cfg.TestFilePattern,
-		uploadToken:            cfg.UploadToken,
-		testProcessEnv:         cfg.TestProcessEnv,
 		SelectorListPath:       cfg.SelectorListPath,
-		persistentRunner:       cfg.PersistentRunner,
+		PersistentRunner:       cfg.PersistentRunner,
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	switch testRunner := cfg.TestRunner; testRunner {
-	case "rspec":
-		return NewRspec(runnerConfig), nil
-	case "jest":
-		return NewJest(runnerConfig), nil
-	case "vitest":
-		return NewVitest(runnerConfig), nil
-	case "cypress":
-		return NewCypress(runnerConfig), nil
-	case "playwright":
-		return NewPlaywright(runnerConfig), nil
-	case "pytest":
-		return NewPytest(runnerConfig)
-	case "gotest":
-		return NewGoTest(runnerConfig), nil
-	case "cucumber":
-		return NewCucumber(runnerConfig), nil
-	case "custom":
-		return NewCustom(runnerConfig)
-	default:
-		// Update the error message to include the new runner
-		return nil, fmt.Errorf("unsupported value for BUILDKITE_TEST_ENGINE_TEST_RUNNER: runner value %q is invalid, possible values are 'rspec', 'jest', 'vitest', 'cypress', 'playwright', 'pytest', 'gotest', 'cucumber', or 'custom'", testRunner)
-	}
+	r.uploadToken = cfg.UploadToken
+	r.testProcessEnv = cfg.TestProcessEnv
+	return r, nil
 }
+
+// mustBuiltin is for the runners that accept every configuration.
+func mustBuiltin(name string, r RunnerConfig) *PluginRunner {
+	runner, err := newBuiltin(name, r)
+	if err != nil {
+		panic(fmt.Sprintf("configuring the %s runner: %v", name, err))
+	}
+	return runner
+}
+
+func NewRspec(r RunnerConfig) *PluginRunner           { return mustBuiltin("rspec", r) }
+func NewJest(r RunnerConfig) *PluginRunner            { return mustBuiltin("jest", r) }
+func NewVitest(r RunnerConfig) *PluginRunner          { return mustBuiltin("vitest", r) }
+func NewCypress(r RunnerConfig) *PluginRunner         { return mustBuiltin("cypress", r) }
+func NewPlaywright(r RunnerConfig) *PluginRunner      { return mustBuiltin("playwright", r) }
+func NewGoTest(r RunnerConfig) *PluginRunner          { return mustBuiltin("gotest", r) }
+func NewCucumber(r RunnerConfig) *PluginRunner        { return mustBuiltin("cucumber", r) }
+func NewCustom(r RunnerConfig) (*PluginRunner, error) { return newBuiltin("custom", r) }
+func NewPytest(r RunnerConfig) (*PluginRunner, error) { return newBuiltin("pytest", r) }

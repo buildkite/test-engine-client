@@ -51,7 +51,7 @@ func TestNewVitest(t *testing.T) {
 
 	for _, c := range cases {
 		got := NewVitest(c.input)
-		if diff := cmp.Diff(got.RunnerConfig, c.want, cmp.AllowUnexported(RunnerConfig{})); diff != "" {
+		if diff := cmp.Diff(got.info.Config, c.want); diff != "" {
 			t.Errorf("NewVitest(%v) diff (-got +want):\n%s", c.input, diff)
 		}
 	}
@@ -169,7 +169,7 @@ func TestVitestRun(t *testing.T) {
 		TestCommand: "npx vitest run --reporter=json --outputFile {{resultPath}}",
 		ResultPath:  "vitest.json",
 	})
-	t.Cleanup(func() { os.Remove(vitest.ResultPath) })
+	t.Cleanup(func() { os.Remove(vitest.ResultFilePath()) })
 
 	testCases := []plan.TestCase{{Path: "./spells/expelliarmus.spec.js"}}
 	result := NewRunResult([]plan.TestCase{})
@@ -194,7 +194,7 @@ func TestVitestRun_TestSkipped(t *testing.T) {
 		TestCommand: "npx vitest run --reporter=json --outputFile {{resultPath}}",
 		ResultPath:  "vitest.json",
 	})
-	t.Cleanup(func() { os.Remove(vitest.ResultPath) })
+	t.Cleanup(func() { os.Remove(vitest.ResultFilePath()) })
 
 	testCases := []plan.TestCase{{Path: "./skipped.spec.js"}}
 	result := NewRunResult([]plan.TestCase{})
@@ -222,7 +222,7 @@ func TestVitestRun_TestFailed(t *testing.T) {
 		TestCommand: "npx vitest run --reporter=json --outputFile {{resultPath}}",
 		ResultPath:  "vitest.json",
 	})
-	t.Cleanup(func() { os.Remove(vitest.ResultPath) })
+	t.Cleanup(func() { os.Remove(vitest.ResultFilePath()) })
 
 	testCases := []plan.TestCase{{Path: "./failure.spec.js"}}
 	result := NewRunResult([]plan.TestCase{})

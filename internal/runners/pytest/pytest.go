@@ -1,4 +1,5 @@
-package runner
+// Package pytest is the runner plugin for pytest.
+package pytest
 
 import (
 	"encoding/json"
@@ -10,36 +11,25 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/buildkite/test-engine-client/v3/internal/debug"
-	"github.com/buildkite/test-engine-client/v3/internal/plan"
+	"github.com/buildkite/test-engine-client/v3/internal/runnerplugin"
 	"github.com/kballard/go-shellquote"
-	"github.com/urfave/cli/v3"
 	"golang.org/x/mod/semver"
 )
 
-type Pytest struct {
-	RunnerConfig
-	useJUnit bool
-}
+type handler struct{}
 
-func (p Pytest) Name() string {
-	return "pytest"
-}
+// New returns the pytest handler.
+func New() runnerplugin.Handler { return handler{} }
 
-// RunnerProcessEnv names each buildkite-pytest like a pytest-xdist worker,
-// so per-worker isolation (test databases, ports) that reads these variables
-// keeps working.
-func (p Pytest) RunnerProcessEnv(index, count int) []string {
-	return []string{fmt.Sprintf("PYTEST_XDIST_WORKER=gw%d", index), fmt.Sprintf("PYTEST_XDIST_WORKER_COUNT=%d", count)}
-}
+var (
+	_ runnerplugin.ExampleDiscoverer  = handler{}
+	_ runnerplugin.AttemptInterpreter = handler{}
+	_ runnerplugin.BatchReportParser  = handler{}
+)
 
-// NewPytest returns a pytest runner, or an error that exits with status 1
-// when c needs buildkite-test-collector features that aren't installed.
-func NewPytest(c RunnerConfig) (Pytest, error) {
-	// buildkite-pytest, pool exec's persistent runner, is part of
-	// buildkite-test-collector and reports its JSON, whether or not bktec's
-	// python can import it.
-	pluginInstalled := c.persistentRunner || checkPythonPackageInstalled("buildkite_test_collector") // python import only uses underscore
+func (handler) Configure(request runnerplugin.ConfigureRequest) (runnerplugin.ConfigureResponse, error) {
+	c := request.Config
+	pluginInstalled := collectorInstalled(c)
 
 	useJUnit := !pluginInstalled
 
@@ -47,24 +37,33 @@ func NewPytest(c RunnerConfig) (Pytest, error) {
 		// Ensure buildkite-test-collector version is >1.2.0 for --tag-filters support
 		if c.TagFilters != "" {
 			if err := checkBuildkiteTestCollectorVersion("1.2.0"); err != nil {
-				return Pytest{}, cli.Exit(fmt.Sprintf("Error: %v\nPlease upgrade with: pip install --upgrade buildkite-test-collector", err), 1)
+				return runnerplugin.ConfigureResponse{}, fmt.Errorf("%w\nPlease upgrade with: pip install --upgrade buildkite-test-collector", err)
 			}
 		}
 		if c.TestCommand == "" {
 			c.TestCommand = "pytest {{testExamples}} --json={{resultPath}}"
 		}
 		if c.ResultPath == "" {
-			c.ResultPath = getRandomTempFilename("pytest-results.json")
+			path, err := getRandomTempFilename("pytest-results.json")
+			if err != nil {
+				return runnerplugin.ConfigureResponse{}, err
+			}
+			c.ResultPath = path
 		}
 	} else {
 		if c.TagFilters != "" {
-			return Pytest{}, cli.Exit("Error: --tag-filters requires the 'buildkite-test-collector' package.\nPlease install it with: pip install buildkite-test-collector.", 1)
+			//nolint:staticcheck // ST1005: the message is what bktest has always shown.
+			return runnerplugin.ConfigureResponse{}, errors.New("--tag-filters requires the 'buildkite-test-collector' package.\nPlease install it with: pip install buildkite-test-collector.")
 		}
 		if c.TestCommand == "" {
 			c.TestCommand = "pytest {{testExamples}} --junit-xml={{resultPath}}"
 		}
 		if c.ResultPath == "" {
-			c.ResultPath = getRandomTempFilename("pytest-results.xml")
+			path, err := getRandomTempFilename("pytest-results.xml")
+			if err != nil {
+				return runnerplugin.ConfigureResponse{}, err
+			}
+			c.ResultPath = path
 		}
 	}
 
@@ -74,7 +73,8 @@ func NewPytest(c RunnerConfig) (Pytest, error) {
 		useJUnit = true
 	} else if strings.Contains(c.TestCommand, "--json=") {
 		if !pluginInstalled {
-			return Pytest{}, cli.Exit("Error: --json requires the 'buildkite-test-collector' package to be installed.\nPlease install it with: pip install buildkite-test-collector.", 1)
+			//nolint:staticcheck // ST1005: the message is what bktest has always shown.
+			return runnerplugin.ConfigureResponse{}, errors.New("--json requires the 'buildkite-test-collector' package to be installed.\nPlease install it with: pip install buildkite-test-collector.")
 		}
 		useJUnit = false
 	}
@@ -93,76 +93,80 @@ func NewPytest(c RunnerConfig) (Pytest, error) {
 		c.RetryTestCommand = c.TestCommand
 	}
 
-	return Pytest{
-		RunnerConfig: c,
-		useJUnit:     useJUnit,
-	}, nil
+	response := runnerplugin.ConfigureResponse{
+		Name:   "pytest",
+		Config: c,
+		Features: runnerplugin.Features{
+			SplitByFile:     true,
+			SplitByExample:  true,
+			FilterTestFiles: true,
+			FilterTestByTag: true,
+			AutoRetry:       true,
+			Mute:            true,
+			Skip:            true,
+			SplitBySelector: true,
+		},
+		// pytest's ResultFormat is for uploads, and is empty when
+		// buildkite-test-collector uploads its JSON report itself.
+		BatchReportFormat: "pytest-json",
+	}
+	if useJUnit {
+		response.ResultFormat = "junit"
+		response.BatchReportFormat = "pytest-junit"
+	}
+	return response, nil
 }
 
-func (p Pytest) ResultFormat() string {
-	if p.useJUnit {
-		return "junit"
-	}
-	return ""
+// collectorInstalled reports whether pytest runs with buildkite-test-collector.
+func collectorInstalled(c runnerplugin.Config) bool {
+	// buildkite-pytest, pool exec's persistent runner, is part of
+	// buildkite-test-collector and reports its JSON, whether or not bktec's
+	// python can import it.
+	return c.PersistentRunner || checkPythonPackageInstalled("buildkite_test_collector") // python import only uses underscore
 }
 
-func (p Pytest) SupportedFeatures() SupportedFeatures {
-	return SupportedFeatures{
-		SplitByFile:     true,
-		SplitByExample:  true,
-		FilterTestFiles: true,
-		FilterTestByTag: true,
-		AutoRetry:       true,
-		Mute:            true,
-		Skip:            true,
-		SplitBySelector: true,
-	}
-}
-
-func (p Pytest) Run(result *RunResult, testCases []plan.TestCase, retry bool) error {
-	cmd, err := BuildCommand(p, testCases, retry)
-	if err != nil {
-		return err
-	}
-
-	cmdErr := runAndForwardSignal(cmd)
+func (handler) InterpretAttempt(request runnerplugin.InterpretAttemptRequest) (runnerplugin.InterpretAttemptResponse, error) {
+	var response runnerplugin.InterpretAttemptResponse
+	useJUnit := request.ResultFormat == "junit"
 	parseExit2JSON := false
 
 	// Only rescue exit code 1 because it indicates a test failures.
 	// Ref: https://docs.pytest.org/en/7.1.x/reference/exit-codes.html
-	if exitError := new(exec.ExitError); errors.As(cmdErr, &exitError) && exitError.ExitCode() != 1 {
+	if exitCode := request.ExitCode; exitCode != 0 && exitCode != 1 {
 		// pytest exits 2 for collection errors, and buildkite-test-collector can
 		// still write tagged JSON results for those errors.
-		if p.useJUnit || exitError.ExitCode() != 2 {
-			return cmdErr
+		if useJUnit || exitCode != 2 {
+			return response, nil
 		}
 		parseExit2JSON = true
 	}
 
 	var parseErr error
-	if p.useJUnit {
-		parseErr = p.runParseJUnit(result)
+	if useJUnit {
+		parseErr = runParseJUnit(&response, request.Config.ResultPath)
 	} else {
-		parseErr = p.runParseJSON(result)
+		parseErr = runParseJSON(&response, request.Config.ResultPath)
 	}
 	if parseErr != nil {
-		fmt.Printf("Buildkite Test Engine Client: Failed to read test output, failed tests will not be retried: %v\n", parseErr)
+		response.Messages = append(response.Messages, fmt.Sprintf("Buildkite Test Engine Client: Failed to read test output, failed tests will not be retried: %v", parseErr))
 	}
-	if parseExit2JSON && result.Status() != RunStatusError {
-		result.error = cmdErr
+	// Without a collection error in the report, the command's error is the
+	// run's error.
+	if parseExit2JSON && response.RunError == nil {
+		response.RunError = request.Error
 	}
 
-	return cmdErr
+	return response, nil
 }
 
-func (p Pytest) runParseJSON(result *RunResult) error {
-	tests, parseErr := parseTestEngineTestResult(p.ResultPath)
+func runParseJSON(response *runnerplugin.InterpretAttemptResponse, resultPath string) error {
+	tests, parseErr := runnerplugin.ReadTestEngineResults(resultPath)
 	if parseErr != nil {
 		return parseErr
 	}
 
 	for _, test := range tests {
-		recordPytestJSONTestResult(result, test)
+		recordPytestJSONTestResult(response, test)
 	}
 
 	return nil
@@ -170,22 +174,25 @@ func (p Pytest) runParseJSON(result *RunResult) error {
 
 const pytestCollectionErrorTag = "test.pytest_collection_error"
 
-func recordPytestJSONTestResult(result *RunResult, test TestEngineTest) {
+func recordPytestJSONTestResult(response *runnerplugin.InterpretAttemptResponse, test runnerplugin.TestEngineTest) {
 	path := pytestPathFromTestEngineResult(test.Scope, test.Name)
 
-	result.RecordTestResult(plan.TestCase{
-		Identifier: test.ID,
-		Format:     plan.TestCaseFormatExample,
-		Scope:      test.Scope,
-		Name:       test.Name,
-		// pytest can execute individual tests using node IDs, which are filenames,
-		// class names (if any), and functions separated by `::`.
-		// Ref: https://docs.pytest.org/en/6.2.x/usage.html#nodeids
-		Path: path,
-	}, test.Result)
+	response.Tests = append(response.Tests, runnerplugin.TestResult{
+		TestCase: runnerplugin.TestCase{
+			Identifier: test.ID,
+			Format:     runnerplugin.FormatExample,
+			Scope:      test.Scope,
+			Name:       test.Name,
+			// pytest can execute individual tests using node IDs, which are filenames,
+			// class names (if any), and functions separated by `::`.
+			// Ref: https://docs.pytest.org/en/6.2.x/usage.html#nodeids
+			Path: path,
+		},
+		Status: test.Result,
+	})
 
 	if test.Tags[pytestCollectionErrorTag] == "true" {
-		result.error = fmt.Errorf("pytest collection failed: %s", path)
+		response.RunError = fmt.Errorf("pytest collection failed: %s", path)
 	}
 }
 
@@ -197,17 +204,33 @@ func pytestPathFromTestEngineResult(scope, name string) string {
 	return fmt.Sprintf("%s::%s", scope, name)
 }
 
+// ParseBatchReport parses the report of one pytest command run by bktec pool
+// consume.
+func (handler) ParseBatchReport(request runnerplugin.ParseBatchReportRequest) (runnerplugin.ParseBatchReportResponse, error) {
+	var parse func([]byte) (runnerplugin.ParseBatchReportResponse, error)
+	switch request.Format {
+	case "pytest-json":
+		parse = parsePytestJSONBatchReport
+	case "pytest-junit":
+		parse = parsePytestJUnitBatchReport
+	default:
+		return runnerplugin.ParseBatchReportResponse{}, fmt.Errorf("unsupported runner report format %q", request.Format)
+	}
+	data := request.Data
+	return parse(data)
+}
+
 // parsePytestJSONBatchReport handles the buildkite-test-collector JSON report
 // of one pytest command run by bktec pool consume.
-func parsePytestJSONBatchReport(data []byte) (ParsedReport, error) {
-	var tests *[]TestEngineTest
+func parsePytestJSONBatchReport(data []byte) (runnerplugin.ParseBatchReportResponse, error) {
+	var tests *[]runnerplugin.TestEngineTest
 	if err := json.Unmarshal(data, &tests); err != nil {
-		return ParsedReport{}, fmt.Errorf("invalid pytest JSON report: %w", err)
+		return runnerplugin.ParseBatchReportResponse{}, fmt.Errorf("invalid pytest JSON report: %w", err)
 	}
 	if tests == nil {
-		return ParsedReport{}, fmt.Errorf("invalid pytest JSON report: not a list of tests")
+		return runnerplugin.ParseBatchReportResponse{}, fmt.Errorf("invalid pytest JSON report: not a list of tests")
 	}
-	var parsed ParsedReport
+	var parsed runnerplugin.ParseBatchReportResponse
 	seen := map[string]int{}
 	for _, test := range *tests {
 		// A file that fails to collect has no tests to report, so its attempt
@@ -224,8 +247,8 @@ func parsePytestJSONBatchReport(data []byte) (ParsedReport, error) {
 			continue
 		}
 		path := pytestPathFromTestEngineResult(test.Scope, test.Name)
-		if err := addPytestBatchTest(&parsed, seen, plan.TestCase{Scope: test.Scope, Name: test.Name, Path: path}, test.Result); err != nil {
-			return ParsedReport{}, err
+		if err := addPytestBatchTest(&parsed, seen, runnerplugin.TestCase{Scope: test.Scope, Name: test.Name, Path: path}, test.Result); err != nil {
+			return runnerplugin.ParseBatchReportResponse{}, err
 		}
 	}
 	return parsed, nil
@@ -233,26 +256,26 @@ func parsePytestJSONBatchReport(data []byte) (ParsedReport, error) {
 
 // parsePytestJUnitBatchReport handles the JUnit XML report of one pytest
 // command run by bktec pool consume.
-func parsePytestJUnitBatchReport(data []byte) (ParsedReport, error) {
-	tests, err := parseJUnitXML(data)
+func parsePytestJUnitBatchReport(data []byte) (runnerplugin.ParseBatchReportResponse, error) {
+	tests, err := runnerplugin.ParseJUnitXML(data)
 	if err != nil {
-		return ParsedReport{}, fmt.Errorf("invalid pytest JUnit XML report: %w", err)
+		return runnerplugin.ParseBatchReportResponse{}, fmt.Errorf("invalid pytest JUnit XML report: %w", err)
 	}
-	var parsed ParsedReport
+	var parsed runnerplugin.ParseBatchReportResponse
 	seen := map[string]int{}
 	for _, test := range tests {
 		// pytest reports collection errors and module-level skips without a
 		// classname. Neither is a test.
 		if test.Classname == "" {
-			if test.Result != TestStatusSkipped {
+			if test.Result != runnerplugin.StatusSkipped {
 				parsed.ErrorsOutsideTests = true
 			}
 			continue
 		}
 		// Scope is the raw classname, as in runParseJUnit.
 		path := pytestNodeIDFromJUnit(test.Classname, test.Name)
-		if err := addPytestBatchTest(&parsed, seen, plan.TestCase{Scope: test.Classname, Name: test.Name, Path: path}, test.Result); err != nil {
-			return ParsedReport{}, err
+		if err := addPytestBatchTest(&parsed, seen, runnerplugin.TestCase{Scope: test.Classname, Name: test.Name, Path: path}, test.Result); err != nil {
+			return runnerplugin.ParseBatchReportResponse{}, err
 		}
 	}
 	return parsed, nil
@@ -262,9 +285,9 @@ func parsePytestJUnitBatchReport(data []byte) (ParsedReport, error) {
 // relative to its rootdir, and matches it to the leased file in the node ID.
 // pytest can report a test twice, such as when it fails and its teardown
 // errors, so the test is reported once: failed if any report failed.
-func addPytestBatchTest(parsed *ParsedReport, seen map[string]int, test plan.TestCase, status TestStatus) error {
+func addPytestBatchTest(parsed *runnerplugin.ParseBatchReportResponse, seen map[string]int, test runnerplugin.TestCase, status runnerplugin.TestStatus) error {
 	switch status {
-	case TestStatusPassed, TestStatusFailed, TestStatusSkipped:
+	case runnerplugin.StatusPassed, runnerplugin.StatusFailed, runnerplugin.StatusSkipped:
 	default:
 		return fmt.Errorf("unknown pytest test status %q", status)
 	}
@@ -273,33 +296,36 @@ func addPytestBatchTest(parsed *ParsedReport, seen map[string]int, test plan.Tes
 		return fmt.Errorf("pytest test %q has no file or name", test.Path)
 	}
 	if i, ok := seen[test.Path]; ok {
-		if status == TestStatusFailed || parsed.Tests[i].Status == TestStatusSkipped {
+		if status == runnerplugin.StatusFailed || parsed.Tests[i].Status == runnerplugin.StatusSkipped {
 			parsed.Tests[i].Status = status
 		}
 		return nil
 	}
 	test.Identifier = test.Path
 	seen[test.Path] = len(parsed.Tests)
-	parsed.Tests = append(parsed.Tests, ReportedTest{TestCase: test, Status: status, Selector: file})
+	parsed.Tests = append(parsed.Tests, runnerplugin.BatchTest{TestCase: test, Status: status, Selector: file})
 	return nil
 }
 
-func (p Pytest) runParseJUnit(result *RunResult) error {
-	tests, parseErr := loadAndParseJUnitXML(p.ResultPath)
+func runParseJUnit(response *runnerplugin.InterpretAttemptResponse, resultPath string) error {
+	tests, parseErr := runnerplugin.ReadJUnitXML(resultPath)
 	if parseErr != nil {
 		return parseErr
 	}
 
 	for _, test := range tests {
 		path := pytestNodeIDFromJUnit(test.Classname, test.Name)
-		result.RecordTestResult(plan.TestCase{
-			Identifier: path,
-			Format:     plan.TestCaseFormatExample,
-			// JUnit XML ingestion set Scope to the raw classname
-			Scope: test.Classname,
-			Name:  test.Name,
-			Path:  path,
-		}, test.Result)
+		response.Tests = append(response.Tests, runnerplugin.TestResult{
+			TestCase: runnerplugin.TestCase{
+				Identifier: path,
+				Format:     runnerplugin.FormatExample,
+				// JUnit XML ingestion set Scope to the raw classname
+				Scope: test.Classname,
+				Name:  test.Name,
+				Path:  path,
+			},
+			Status: test.Result,
+		})
 	}
 
 	return nil
@@ -357,23 +383,7 @@ func pytestNodeIDFromJUnit(classname, name string) (path string) {
 	return
 }
 
-func (p Pytest) DiscoverTestTargets() ([]string, error) {
-	debug.Println("Discovering test files with include pattern:", p.TestFilePattern, "exclude pattern:", p.TestFileExcludePattern)
-	files, err := discoverTestFiles(p.TestFilePattern, p.TestFileExcludePattern)
-	debug.Println("Discovered", len(files), "files")
-
-	if err != nil {
-		return nil, err
-	}
-
-	if len(files) == 0 {
-		return nil, fmt.Errorf("no files found with pattern %q and exclude pattern %q", p.TestFilePattern, p.TestFileExcludePattern)
-	}
-
-	return files, nil
-}
-
-// GetExamples returns an array of test examples within the given files.
+// DiscoverExamples returns an array of test examples within the given files.
 // It uses `pytest --collect-only -q` to enumerate individual tests.
 //
 // --tag-filters can be used to filter tests by markers if specified.
@@ -382,28 +392,36 @@ func (p Pytest) DiscoverTestTargets() ([]string, error) {
 //
 // The --tag-filters feature also assumes Python Test Collector plugin
 // version >1.2.0 is installed.
-func (p Pytest) GetExamples(files []string) ([]plan.TestCase, error) {
-	if len(files) == 0 {
-		return []plan.TestCase{}, nil
+func (handler) DiscoverExamples(request runnerplugin.DiscoverExamplesRequest) (runnerplugin.DiscoverExamplesResponse, error) {
+	response := runnerplugin.DiscoverExamplesResponse{TestCases: []runnerplugin.TestCase{}}
+	if len(request.Files) == 0 {
+		return response, nil
 	}
+	useJUnit := request.ResultFormat == "junit"
 
 	args := []string{"--collect-only", "-q"}
-	if p.TagFilters != "" {
-		args = append(args, "--tag-filters", p.TagFilters)
+	if request.Config.TagFilters != "" {
+		args = append(args, "--tag-filters", request.Config.TagFilters)
 	}
-	args = append(args, files...)
+	args = append(args, request.Files...)
+	// #nosec G204 -- the files and tag filters are configured by the bktest user.
 	cmd := exec.Command("pytest", args...)
 
 	output, err := cmd.Output()
 	if err != nil {
 		// Include stderr in error message for debugging
 		if exitErr, ok := err.(*exec.ExitError); ok {
-			return nil, fmt.Errorf("pytest collection failed: %s", exitErr.Stderr)
+			return response, fmt.Errorf("pytest collection failed: %s", exitErr.Stderr)
 		}
-		return nil, fmt.Errorf("pytest collection failed: %w", err)
+		return response, fmt.Errorf("pytest collection failed: %w", err)
 	}
 
-	return p.parsePytestCollectOutput(string(output))
+	testCases, err := parsePytestCollectOutput(string(output), useJUnit)
+	if err != nil {
+		return response, err
+	}
+	response.TestCases = testCases
+	return response, nil
 }
 
 // parsePytestCollectOutput parses the output of `pytest --collect-only -q`
@@ -416,8 +434,8 @@ func (p Pytest) GetExamples(files []string) ([]plan.TestCase, error) {
 //	test_auth.py::test_param[value1]
 //
 //	3 tests collected in 0.05s
-func (p Pytest) parsePytestCollectOutput(output string) ([]plan.TestCase, error) {
-	var testCases []plan.TestCase
+func parsePytestCollectOutput(output string, useJUnit bool) ([]runnerplugin.TestCase, error) {
+	var testCases []runnerplugin.TestCase
 
 	for _, line := range strings.Split(output, "\n") {
 		line = strings.TrimSpace(line)
@@ -428,7 +446,7 @@ func (p Pytest) parsePytestCollectOutput(output string) ([]plan.TestCase, error)
 		}
 
 		// Parse node ID: "file.py::TestClass::test_method" or "file.py::test_func"
-		testCases = append(testCases, p.mapNodeIDToTestCase(line))
+		testCases = append(testCases, mapNodeIDToTestCase(line, useJUnit))
 	}
 
 	return testCases, nil
@@ -438,7 +456,7 @@ func (p Pytest) parsePytestCollectOutput(output string) ([]plan.TestCase, error)
 // Node ID format: file_path::class::method or file_path::function
 // Must match the format used by buildkite-test-collector for pytest.
 // Scope is everything except the final component, Name is the last component.
-func (p Pytest) mapNodeIDToTestCase(nodeID string) plan.TestCase {
+func mapNodeIDToTestCase(nodeID string, useJUnit bool) runnerplugin.TestCase {
 	// Split on the last :: to get scope (everything before) and name (last component)
 	lastIdx := strings.LastIndex(nodeID, "::")
 	scope := ""
@@ -449,16 +467,16 @@ func (p Pytest) mapNodeIDToTestCase(nodeID string) plan.TestCase {
 	}
 
 	// There is difference between the scope reported by test-collector and native JUnit XML.
-	if p.useJUnit {
+	if useJUnit {
 		scope = collectorScopeToJunitScope(scope)
 	}
 
-	return plan.TestCase{
+	return runnerplugin.TestCase{
 		Identifier: nodeID,
 		Path:       nodeID,
 		Scope:      scope,
 		Name:       name,
-		Format:     plan.TestCaseFormatExample,
+		Format:     runnerplugin.FormatExample,
 	}
 }
 
@@ -488,13 +506,13 @@ func collectorScopeToJunitScope(scope string) string {
 	return classname
 }
 
-func (p Pytest) CommandNameAndArgs(testCases []plan.TestCase, retry bool) (string, []string, error) {
-	cmd := p.TestCommand
-	if retry {
-		cmd = p.RetryTestCommand
+func (handler) PrepareAttempt(request runnerplugin.PrepareAttemptRequest) (runnerplugin.PrepareAttemptResponse, error) {
+	cmd := request.Config.TestCommand
+	if request.Retry {
+		cmd = request.Config.RetryTestCommand
 	}
 
-	testPaths := pathsFromTestCases(testCases)
+	testPaths := runnerplugin.Paths(request.TestCases)
 
 	testExamples := shellquote.Join(testPaths...)
 
@@ -504,27 +522,28 @@ func (p Pytest) CommandNameAndArgs(testCases []plan.TestCase, retry bool) (strin
 		cmd = cmd + " " + testExamples
 	}
 
-	cmd = strings.Replace(cmd, "{{resultPath}}", p.ResultPath, 1)
+	cmd = strings.Replace(cmd, "{{resultPath}}", request.Config.ResultPath, 1)
 
 	args, err := shellquote.Split(cmd)
 	if err != nil {
-		return "", []string{}, err
+		return runnerplugin.PrepareAttemptResponse{}, err
 	}
 
-	return args[0], args[1:], nil
+	return runnerplugin.PrepareAttemptResponse{Argv: args}, nil
 }
 
-func getRandomTempFilename(filename string) string {
+func getRandomTempFilename(filename string) (string, error) {
 	tempDir, err := os.MkdirTemp("", "bktec-pytest-*")
 	if err != nil {
-		panic(err)
+		return "", err
 	}
-	return filepath.Join(tempDir, filename)
+	return filepath.Join(tempDir, filename), nil
 }
 
 // getPythonPackageVersion retrieves the version of a Python package using importlib.metadata.
 // The pkgName should use hyphens (e.g., "buildkite-test-collector") as that's the package name in metadata.
 func getPythonPackageVersion(pkgName string) (string, error) {
+	// #nosec G204 -- the package name is a constant in this file.
 	pythonCmd := exec.Command("python", "-c", "import importlib.metadata, sys; print(importlib.metadata.version(sys.argv[1]))", pkgName)
 	output, err := pythonCmd.Output()
 	if err != nil {
@@ -565,8 +584,16 @@ func checkBuildkiteTestCollectorVersion(requiredVersion string) error {
 
 func checkPythonPackageInstalled(pkgName string) bool {
 	// This is the most reliable way I can find. Hopefully it should work regardless of if user uses pip, poetry or uv
+	// #nosec G204 -- the package name is a constant in this file.
 	pythonCmd := exec.Command("python", "-c", "import importlib.util, sys; print(importlib.util.find_spec(sys.argv[1]) is not None)", pkgName)
 	output, err := pythonCmd.Output()
 
 	return err == nil && strings.TrimSpace(string(output)) == "True"
+}
+
+// RunnerProcessEnv names each buildkite-pytest like a pytest-xdist worker,
+// so per-worker isolation (test databases, ports) that reads these variables
+// keeps working.
+func (handler) RunnerProcessEnv(index, count int) []string {
+	return []string{fmt.Sprintf("PYTEST_XDIST_WORKER=gw%d", index), fmt.Sprintf("PYTEST_XDIST_WORKER_COUNT=%d", count)}
 }

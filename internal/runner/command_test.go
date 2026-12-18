@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/buildkite/test-engine-client/v3/internal/config"
 )
 
 func TestRunAndForwardSignal(t *testing.T) {
@@ -151,11 +153,15 @@ func TestEnvironmentWithOverridesReplacesInheritedValues(t *testing.T) {
 }
 
 func TestBuildCommandUsesTestProcessEnvironment(t *testing.T) {
-	testRunner := NewRspec(RunnerConfig{
+	testRunner, err := DetectRunner(&config.Config{
+		TestRunner:     "rspec",
 		TestCommand:    "echo {{testExamples}}",
-		uploadToken:    "upstream-token",
-		testProcessEnv: map[string]string{"BUILDKITE_TESTS_OTLP_TOKEN": "local-token", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:1234/v1/traces"},
+		UploadToken:    "upstream-token",
+		TestProcessEnv: map[string]string{"BUILDKITE_TESTS_OTLP_TOKEN": "local-token", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:1234/v1/traces"},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	cmd, err := BuildCommand(testRunner, nil, false)
 	if err != nil {
 		t.Fatalf("BuildCommand() error = %v", err)

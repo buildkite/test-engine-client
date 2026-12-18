@@ -1006,18 +1006,15 @@ func TestPoolExecExitStatusDistinguishesFailedAttemptsAndRunnerErrors(t *testing
 				cfg.JobID = "job"
 			}
 			cfg.ServerBaseURL, cfg.AccessToken, cfg.OIDC = server.URL, "header.payload.signature", false
-			output, err := os.CreateTemp(t.TempDir(), "stdout")
-			if err != nil {
-				t.Fatal(err)
-			}
-			stdout := os.Stdout
-			os.Stdout = output
-			t.Cleanup(func() { os.Stdout = stdout; output.Close() })
-			err = PoolExec(context.Background(), &cfg, "", []string{os.Args[0], "-test.run=^TestPoolPersistentChild$"}, tc.localRetries, runnerexec.Options{StartupTimeout: 2 * time.Second, ShutdownTimeout: 2 * time.Second})
-			os.Stdout = stdout
-			data, readErr := os.ReadFile(output.Name())
+			logPath := captureJobLog(t, "bktest/pool/exec")
+			err := PoolExec(context.Background(), &cfg, "", []string{os.Args[0], "-test.run=^TestPoolPersistentChild$"}, tc.localRetries, runnerexec.Options{StartupTimeout: 2 * time.Second, ShutdownTimeout: 2 * time.Second})
+			data, readErr := os.ReadFile(logPath)
 			if readErr != nil {
 				t.Fatal(readErr)
+			}
+			wantMarker := tc.result == "failed" && tc.wantCode != 0
+			if got := bytes.Contains(data, []byte("state=error:id="+os.Getenv("BKTEST_PROGRAM_STATUS_PARENT_ID"))); got != wantMarker {
+				t.Errorf("failed test marker present=%t, want %t; output:\n%s", got, wantMarker, data)
 			}
 			if got := strings.Contains(string(data), "Test Scheduler confirmed no terminal failures for this worker."); got != tc.wantExplanation {
 				t.Errorf("outcome explanation present=%t, want %t; output:\n%s", got, tc.wantExplanation, data)
