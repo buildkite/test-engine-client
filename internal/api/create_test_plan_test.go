@@ -13,7 +13,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 )
 
-func TestCreateTestPlan(t *testing.T) {
+func TestCreateTestPlanRaw_ByFile(t *testing.T) {
 	params := TestPlanParams{
 		Runner:      "rspec",
 		Branch:      "tet-123-add-branch-name",
@@ -79,9 +79,9 @@ func TestCreateTestPlan(t *testing.T) {
 		ServerBaseURL:    svr.URL,
 	})
 
-	got, err := apiClient.CreateTestPlan(ctx, "rspec", params)
+	got, _, err := apiClient.CreateTestPlanRaw(ctx, "rspec", params)
 	if err != nil {
-		t.Fatalf("CreateTestPlan() error = %v", err)
+		t.Fatalf("CreateTestPlanRaw() error = %v", err)
 	}
 
 	want := plan.TestPlan{
@@ -100,7 +100,7 @@ func TestCreateTestPlan(t *testing.T) {
 	}
 
 	if diff := cmp.Diff(got, want); diff != "" {
-		t.Errorf("CreateTestPlan() diff (-got +want):\n%s", diff)
+		t.Errorf("CreateTestPlanRaw() diff (-got +want):\n%s", diff)
 	}
 }
 
@@ -169,7 +169,7 @@ func TestCreateTestPlanRaw_EmptyBody(t *testing.T) {
 	}
 }
 
-func TestCreateTestPlan_SplitByExample(t *testing.T) {
+func TestCreateTestPlanRaw_SplitByExample(t *testing.T) {
 	params := TestPlanParams{
 		Identifier:  "abc123",
 		Parallelism: 3,
@@ -239,9 +239,9 @@ func TestCreateTestPlan_SplitByExample(t *testing.T) {
 		ServerBaseURL:    svr.URL,
 	})
 
-	got, err := apiClient.CreateTestPlan(ctx, "rspec", params)
+	got, _, err := apiClient.CreateTestPlanRaw(ctx, "rspec", params)
 	if err != nil {
-		t.Fatalf("CreateTestPlan() error = %v", err)
+		t.Fatalf("CreateTestPlanRaw() error = %v", err)
 	}
 
 	want := plan.TestPlan{
@@ -270,11 +270,11 @@ func TestCreateTestPlan_SplitByExample(t *testing.T) {
 	}
 
 	if diff := cmp.Diff(got, want); diff != "" {
-		t.Errorf("CreateTestPlan() diff (-got +want):\n%s", diff)
+		t.Errorf("CreateTestPlanRaw() diff (-got +want):\n%s", diff)
 	}
 }
 
-func TestCreateTestPlan_Selector(t *testing.T) {
+func TestCreateTestPlanRaw_Selector(t *testing.T) {
 	params := TestPlanParams{
 		Runner:         "gotest",
 		Identifier:     "abc123",
@@ -325,9 +325,9 @@ func TestCreateTestPlan_Selector(t *testing.T) {
 		ServerBaseURL:    svr.URL,
 	})
 
-	got, err := apiClient.CreateTestPlan(ctx, "gotest", params)
+	got, _, err := apiClient.CreateTestPlanRaw(ctx, "gotest", params)
 	if err != nil {
-		t.Fatalf("CreateTestPlan() error = %v", err)
+		t.Fatalf("CreateTestPlanRaw() error = %v", err)
 	}
 
 	medianDuration := 1750.0
@@ -358,11 +358,11 @@ func TestCreateTestPlan_Selector(t *testing.T) {
 	}
 
 	if diff := cmp.Diff(got, want); diff != "" {
-		t.Errorf("CreateTestPlan() diff (-got +want):\n%s", diff)
+		t.Errorf("CreateTestPlanRaw() diff (-got +want):\n%s", diff)
 	}
 }
 
-func TestCreateTestPlan_BadRequest(t *testing.T) {
+func TestCreateTestPlanRaw_BadRequest(t *testing.T) {
 	requestCount := 0
 	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount++
@@ -376,7 +376,7 @@ func TestCreateTestPlan_BadRequest(t *testing.T) {
 		ServerBaseURL: svr.URL,
 	})
 
-	got, err := apiClient.CreateTestPlan(ctx, "my-suite", params)
+	got, _, err := apiClient.CreateTestPlanRaw(ctx, "my-suite", params)
 
 	wantTestPlan := plan.TestPlan{}
 
@@ -385,15 +385,15 @@ func TestCreateTestPlan_BadRequest(t *testing.T) {
 	}
 
 	if diff := cmp.Diff(got, wantTestPlan); diff != "" {
-		t.Errorf("CreateTestPlan() diff (-got +want):\n%s", diff)
+		t.Errorf("CreateTestPlanRaw() diff (-got +want):\n%s", diff)
 	}
 
 	if err.Error() != "bad request" {
-		t.Errorf("CreateTestPlan() error = %v, want %v", err, ErrRetryTimeout)
+		t.Errorf("CreateTestPlanRaw() error = %v, want %v", err, ErrRetryTimeout)
 	}
 }
 
-func TestCreateTestPlan_MutedTests(t *testing.T) {
+func TestCreateTestPlanRaw_MutedTests(t *testing.T) {
 	params := TestPlanParams{
 		Runner:      "rspec",
 		Branch:      "tet-123-add-branch-name",
@@ -436,9 +436,9 @@ func TestCreateTestPlan_MutedTests(t *testing.T) {
 		ServerBaseURL:    svr.URL,
 	})
 
-	got, err := apiClient.CreateTestPlan(ctx, "rspec", params)
+	got, _, err := apiClient.CreateTestPlanRaw(ctx, "rspec", params)
 	if err != nil {
-		t.Fatalf("CreateTestPlan() error = %v", err)
+		t.Fatalf("CreateTestPlanRaw() error = %v", err)
 	}
 
 	want := plan.TestPlan{
@@ -458,11 +458,11 @@ func TestCreateTestPlan_MutedTests(t *testing.T) {
 	}
 
 	if diff := cmp.Diff(got, want); diff != "" {
-		t.Errorf("CreateTestPlan() diff (-got +want):\n%s", diff)
+		t.Errorf("CreateTestPlanRaw() diff (-got +want):\n%s", diff)
 	}
 }
 
-func TestCreateTestPlan_InternalServerError(t *testing.T) {
+func TestCreateTestPlanRaw_InternalServerError(t *testing.T) {
 	originalTimeout := retryTimeout
 	retryTimeout = 1 * time.Millisecond
 	t.Cleanup(func() {
@@ -479,15 +479,15 @@ func TestCreateTestPlan_InternalServerError(t *testing.T) {
 		ServerBaseURL: svr.URL,
 	})
 
-	got, err := apiClient.CreateTestPlan(context.Background(), "my-suite", params)
+	got, _, err := apiClient.CreateTestPlanRaw(context.Background(), "my-suite", params)
 
 	wantTestPlan := plan.TestPlan{}
 
 	if diff := cmp.Diff(got, wantTestPlan); diff != "" {
-		t.Errorf("CreateTestPlan() diff (-got +want):\n%s", diff)
+		t.Errorf("CreateTestPlanRaw() diff (-got +want):\n%s", diff)
 	}
 
 	if !errors.Is(err, ErrRetryTimeout) {
-		t.Errorf("CreateTestPlan() want %v, got %v", ErrRetryTimeout, err)
+		t.Errorf("CreateTestPlanRaw() want %v, got %v", ErrRetryTimeout, err)
 	}
 }

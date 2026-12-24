@@ -24,8 +24,8 @@ const (
 // RunResult is a struct to keep track the results of a test run.
 // It contains the logics to record test results, calculate the status of the run.
 type RunResult struct {
-	// Dependencies holds Jest receipts by absolute test path across local retries.
-	Dependencies map[string]*DependencyReceipt
+	// Dependencies holds Jest records by absolute test path across local retries.
+	Dependencies map[string]*DependencyRecord
 
 	// tests is a map containing individual test results.
 	tests map[string]*TestResult

@@ -34,13 +34,13 @@ func TestFetchDependencyFingerprints(t *testing.T) {
 	t.Chdir(web)
 	require.NoError(t, os.WriteFile("a.js", []byte("original"), 0600))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "yarn.lock"), nil, 0600))
-	result := runner.RunResult{Dependencies: map[string]*runner.DependencyReceipt{
+	result := runner.RunResult{Dependencies: map[string]*runner.DependencyRecord{
 		"a.js": {
 			Selector: "a.js", Files: []string{filepath.Join(web, "a.js")},
 			Dirs: []string{web}, Globs: []string{filepath.ToSlash(web) + "/*.js"},
 		},
 	}}
-	recorded := result.FingerprintJestDependencies(root)["a.js"].Fingerprints
+	recorded := result.FingerprintJestDependencies(root, "")["a.js"].Fingerprints
 	for _, key := range []string{"file:packages/web/a.js", "dir:packages/web", "glob:packages/web/*.js", "runtime:node", "file:yarn.lock"} {
 		require.Contains(t, recorded, key)
 	}
@@ -51,20 +51,19 @@ func TestFetchDependencyFingerprints(t *testing.T) {
 		assert.Equal(t, "GET", r.Method)
 		assert.Equal(t, "/v2/analytics/organizations/org/suites/suite/dependency_map/keys", r.URL.Path)
 		assert.Equal(t, "Bearer token", r.Header.Get("Authorization"))
-		assert.Equal(t, "flags + &", r.URL.Query().Get("variant"))
 		assert.Equal(t, "packages/web/", r.URL.Query().Get("location_prefix"))
 		json.NewEncoder(w).Encode(map[string][]string{"keys": keys})
 	}))
 	defer server.Close()
 	client := api.NewClient(api.ClientConfig{ServerBaseURL: server.URL, OrganizationSlug: "org", AccessToken: "token"})
-	got, err := FetchDependencyFingerprints(t.Context(), client, "suite", "flags + &", "packages/web/")
+	got, err := fetchDependencyFingerprints(t.Context(), client, "suite", "packages/web/", "")
 	require.NoError(t, err)
 	require.Equal(t, recorded, got)
 
 	require.NoError(t, os.WriteFile("a.js", []byte("changed"), 0600))
-	got, err = FetchDependencyFingerprints(t.Context(), client, "suite", "flags + &", "packages/web/")
+	got, err = fetchDependencyFingerprints(t.Context(), client, "suite", "packages/web/", "")
 	require.NoError(t, err)
-	assert.Equal(t, result.FingerprintJestDependencies(root)["a.js"].Fingerprints, got)
+	assert.Equal(t, result.FingerprintJestDependencies(root, "")["a.js"].Fingerprints, got)
 	assert.NotEqual(t, recorded["file:packages/web/a.js"], got["file:packages/web/a.js"])
 }
 
@@ -77,7 +76,7 @@ func TestFetchDependencyFingerprintsEmpty(t *testing.T) {
 	}))
 	defer server.Close()
 	client := api.NewClient(api.ClientConfig{ServerBaseURL: server.URL, OrganizationSlug: "org"})
-	got, err := FetchDependencyFingerprints(t.Context(), client, "suite", "", "")
+	got, err := fetchDependencyFingerprints(t.Context(), client, "suite", "", "")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{}, got)
 }
@@ -119,7 +118,6 @@ func TestResultHistorySelection(t *testing.T) {
 		{"run", keys, selected, "b c"},
 		{"plan then cached run", keys, selected, "b c"},
 		{"pass_only", keys, selected, "b c"},
-		{"any_pass", keys, selected, "b c"},
 		{"metadata opt-out", keys, selected, "b c"},
 		{"nothing selected", keys, zero, ""},
 		{"error plan", keys, `{"tasks":{}}`, "a b c"},
@@ -193,7 +191,7 @@ func TestResultHistorySelection(t *testing.T) {
 					assert.JSONEq(t, `{"selectors":[{"value":"a"},{"value":"b"},{"value":"c"}]}`, string(body["tests"]))
 					if tc.lookup == keys && posts == 1 {
 						want := `{"strategy":"result_history"}`
-						if tc.name == "pass_only" || tc.name == "any_pass" {
+						if tc.name == "pass_only" {
 							want = `{"strategy":"result_history","params":{"skip":"` + tc.name + `"}}`
 						}
 						assert.JSONEq(t, want, string(body["selection"]))
@@ -222,7 +220,7 @@ func TestResultHistorySelection(t *testing.T) {
 				t.Setenv("BUILDKITE_TEST_ENGINE_UPLOAD_DEPENDENCIES", "1")
 			} else {
 				cfg.SelectionStrategy = "result_history"
-				if tc.name == "pass_only" || tc.name == "any_pass" {
+				if tc.name == "pass_only" {
 					cfg.SelectionParams = map[string]string{"skip": tc.name}
 				}
 			}
@@ -257,6 +255,37 @@ func TestResultHistorySelection(t *testing.T) {
 	}
 }
 
+func TestMatrixJobsGetSeparatePlans(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	t.Setenv("BUILDKITE_BUILD_CHECKOUT_PATH", root)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"keys":["file:generated.js"]}`)
+	}))
+	defer server.Close()
+	client := api.NewClient(api.ClientConfig{ServerBaseURL: server.URL})
+	identifier := func(database string, change func(*config.Config)) string {
+		require.NoError(t, os.WriteFile("generated.js", []byte(database), 0o600))
+		cfg := getConfig()
+		cfg.BuildID, cfg.StepID, cfg.Identifier = "build", "step", "build/step"
+		cfg.SelectionStrategy, cfg.Parallelism = "result_history", 1
+		change(cfg)
+		dependencyPlanInputs(t.Context(), client, cfg)
+		return cfg.Identifier
+	}
+	same := func(*config.Config) {}
+	assert.Equal(t, identifier("mysql", same), identifier("mysql", same))
+	assert.NotEqual(t, identifier("mysql", same), identifier("postgres", same))
+	for name, shared := range map[string]func(*config.Config){
+		"parallel jobs":       func(cfg *config.Config) { cfg.Parallelism = 2 },
+		"dynamic parallelism": func(cfg *config.Config) { cfg.MaxParallelism = 2 },
+		"no selection":        func(cfg *config.Config) { cfg.SelectionStrategy = "" },
+		"custom identifier":   func(cfg *config.Config) { cfg.Identifier = "custom" },
+	} {
+		assert.Equal(t, identifier("mysql", shared), identifier("postgres", shared), name)
+	}
+}
+
 func TestRunJestDependencyUpload(t *testing.T) {
 	agent := filepath.Join(t.TempDir(), "buildkite-agent")
 	require.NoError(t, os.WriteFile(agent, []byte(`#!/bin/sh
@@ -270,7 +299,6 @@ echo mocktoken
 	t.Setenv("BUILDKITE", "true")
 	t.Setenv("BUILDKITE_JOB_ID", "job")
 	t.Setenv("BUILDKITE_TEST_ENGINE_OIDC", "true")
-	t.Setenv("BUILDKITE_PIPELINE_DEFAULT_BRANCH", "main")
 	t.Setenv("BUILDKITE_SOURCE", "webhook")
 	t.Setenv("BUILDKITE_PULL_REQUEST", "false")
 	t.Setenv("BUILDKITE_TAG", "")
@@ -306,11 +334,10 @@ process.exitCode = retry || process.env.JEST_REPORT_MODE === 'skipped' ? 0 : 1
 	}{
 		{"passes on retry", 1, 202, "BUILDKITE_SOURCE", "schedule"},
 		{"rejection preserves failure", 0, 403, "", ""},
-		{"outage preserves success", 1, 503, "", ""},
+		{"rejection preserves success", 1, 400, "", ""},
 		{"all skipped", 0, 0, "JEST_REPORT_MODE", "skipped"},
 		{"all unknown", 0, 0, "JEST_REPORT_MODE", "missing"},
 		{"recording disabled", 0, 0, "BUILDKITE_TEST_ENGINE_UPLOAD_DEPENDENCIES", ""},
-		{"non-default branch", 0, 202, "BUILDKITE_PIPELINE_DEFAULT_BRANCH", "trunk"},
 		{"local run", 0, 0, "BUILDKITE", ""},
 		{"no OIDC", 0, 0, "BUILDKITE_TEST_ENGINE_OIDC", "false"},
 		{"missing job ID", 0, 0, "BUILDKITE_JOB_ID", ""},
@@ -357,7 +384,7 @@ process.exitCode = retry || process.env.JEST_REPORT_MODE === 'skipped' ? 0 : 1
 				TestRunner: "jest", ResultPath: "result.json", MaxRetries: tc.retries,
 				TestCommand: "node run.js first {{resultPath}} {{testExamples}}", RetryCommand: "node run.js retry {{resultPath}} {{testNamePattern}}",
 				ServerBaseURL: server.URL, UploadBaseURL: server.URL, Identifier: "plan", Parallelism: 1,
-				JobID: os.Getenv("BUILDKITE_JOB_ID"), Branch: "main", OrganizationSlug: "org", SuiteSlug: "suite", LocationPrefix: "app/",
+				JobID: os.Getenv("BUILDKITE_JOB_ID"), OrganizationSlug: "org", SuiteSlug: "suite", LocationPrefix: "app/",
 				OIDC: os.Getenv("BUILDKITE_TEST_ENGINE_OIDC") == "true", BuildkiteAgentCommand: agent, AccessToken: "api", UploadToken: "static",
 			}
 			err := Run(t.Context(), cfg, "tests.txt")
@@ -378,6 +405,16 @@ process.exitCode = retry || process.env.JEST_REPORT_MODE === 'skipped' ? 0 : 1
 			}
 			output, err := os.ReadFile(log)
 			require.NoError(t, err)
+			if tc.response == http.StatusAccepted {
+				assert.Contains(t, string(output), "bktest: uploaded Jest dependencies for 2 test files\n")
+			} else {
+				assert.NotContains(t, string(output), "uploaded Jest dependencies")
+			}
+			if skipped := strings.Contains(string(output), "bktest: not uploading Jest dependencies"); tc.response != 0 || tc.env == "JEST_REPORT_MODE" || tc.env == "BUILDKITE_TEST_ENGINE_UPLOAD_DEPENDENCIES" {
+				assert.False(t, skipped)
+			} else {
+				assert.True(t, skipped)
+			}
 			if tc.response >= 400 {
 				want := fmt.Sprintf("dependency upload returned %d %s: Upload refused (test_code)", tc.response, http.StatusText(tc.response))
 				assert.Contains(t, string(output), "Warning: could not upload test dependencies: "+want+"\n")
@@ -440,6 +477,119 @@ process.exitCode = retry || process.env.JEST_REPORT_MODE === 'skipped' ? 0 : 1
 			}
 		})
 	}
+}
+
+func TestDependencyUploadsFitServerLimits(t *testing.T) {
+	records := make(map[string]runner.FingerprintedRecord)
+	want := make(map[string][]string)
+	for i := range 23 {
+		selector := fmt.Sprintf("test%02d.js", i)
+		fingerprints := map[string]string{"file:shared.js": "shared"}
+		for j := range i + 1 {
+			fingerprints[fmt.Sprintf("glob:%s/{a,b}%d", selector, j)] = fmt.Sprintf("hash %d", j)
+		}
+		records[selector] = runner.FingerprintedRecord{Fingerprints: fingerprints}
+		want[selector] = slices.Sorted(maps.Keys(fingerprints))
+	}
+	last := records["test22.js"]
+	last.RecorderVersion = "7"
+	records["test22.js"] = last
+
+	for name, limit := range map[string]uploadSize{
+		"delimiters": {bytes: 1 << 20, delimiters: 300},
+		"bytes":      {bytes: 4000, delimiters: 1 << 20},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bodies, _, err := dependencyUploads(records, "app/", limit)
+			require.NoError(t, err)
+			require.Greater(t, len(bodies), 1)
+			got := make(map[string][]string)
+			for _, body := range bodies {
+				z, err := gzip.NewReader(bytes.NewReader(body))
+				require.NoError(t, err)
+				data, err := io.ReadAll(z)
+				require.NoError(t, err)
+				assert.LessOrEqual(t, len(data), limit.bytes)
+				delimiters := 0
+				for _, c := range []string{",", "[", "{", "\n"} {
+					delimiters += bytes.Count(data, []byte(c))
+				}
+				assert.LessOrEqual(t, delimiters, limit.delimiters)
+
+				lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+				assert.Contains(t, string(lines[0]), `"recorder_version":"7"`)
+				var shared struct{ Fingerprints map[string]string }
+				require.NoError(t, json.Unmarshal(lines[1], &shared))
+				for _, line := range lines[2:] {
+					var record struct {
+						Selector string
+						Keys     []string `json:"dependency_keys"`
+					}
+					require.NoError(t, json.Unmarshal(line, &record))
+					require.NotContains(t, got, record.Selector)
+					got[record.Selector] = record.Keys
+					for _, key := range record.Keys {
+						assert.Equal(t, records[record.Selector].Fingerprints[key], shared.Fingerprints[key])
+					}
+				}
+			}
+			assert.Equal(t, want, got)
+		})
+	}
+
+	bodies, count, err := dependencyUploads(records, "app/", uploadSize{bytes: 1000, delimiters: 1000})
+	require.NoError(t, err)
+	uploaded := 0
+	for _, body := range bodies {
+		z, err := gzip.NewReader(bytes.NewReader(body))
+		require.NoError(t, err)
+		data, err := io.ReadAll(z)
+		require.NoError(t, err)
+		assert.NotContains(t, string(data), `"test22.js"`, "an oversized file must not block the others")
+		uploaded += bytes.Count(data, []byte(`"_type":"record"`))
+	}
+	assert.Positive(t, uploaded)
+	assert.Less(t, uploaded, 23)
+	assert.Equal(t, uploaded, count)
+}
+
+func TestUploadDependenciesSendsEveryPart(t *testing.T) {
+	agent := filepath.Join(t.TempDir(), "buildkite-agent")
+	require.NoError(t, os.WriteFile(agent, []byte("#!/bin/sh\necho mocktoken\n"), 0o755))
+	root := t.TempDir()
+	t.Chdir(root)
+	require.NoError(t, os.Mkdir(".git", 0o755))
+	t.Setenv("BUILDKITE_BUILD_CHECKOUT_PATH", root)
+
+	records := map[string]*runner.DependencyRecord{}
+	result := runner.NewRunResult(nil)
+	for i := range 6 {
+		selector := fmt.Sprintf("test%d.js", i)
+		records[selector] = &runner.DependencyRecord{Selector: selector, Result: runner.TestStatusPassed}
+	}
+	result.Dependencies = records
+
+	original := maxUploadSize
+	maxUploadSize = uploadSize{bytes: 2000, delimiters: 1 << 20}
+	t.Cleanup(func() { maxUploadSize = original })
+
+	var posts int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		posts++
+		if posts == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	client := api.NewClient(api.ClientConfig{UploadBaseURL: server.URL})
+	cfg := &config.Config{JobID: "job", OIDC: true, BuildkiteAgentCommand: agent}
+	err := uploadDependencies(t.Context(), client, cfg, result, "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "part 1 of")
+	assert.Greater(t, posts, 1, "a failed part must not stop the remaining parts")
 }
 
 func TestCheckoutRootFindsRepositoryAboveWorkspace(t *testing.T) {

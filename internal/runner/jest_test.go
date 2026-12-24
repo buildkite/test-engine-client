@@ -94,6 +94,7 @@ func TestJestRecordingRuntime(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			addJestRecorderRuntime(cmd)
 			const flag = "--runtime=buildkite-test-collector/jest/runtime"
 			if tc.inject {
 				assert.Contains(t, cmd.Args, flag)

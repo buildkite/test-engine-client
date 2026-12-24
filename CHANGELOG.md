@@ -1,17 +1,13 @@
 # Changelog
 ## Unreleased
 - Let idle `bktest pool run` jobs finish early when Test Scheduler says the pool no longer needs them.
-- Add experimental `--selection-strategy result_history` to `bktest run` and `bktest plan` to skip tests that previously passed with the same inputs. The summary shows how many tests Test Engine selected for each reason.
-- Speed up Jest dependency fingerprinting on large checkouts, including Jest projects with roots in subfolders. Checkout-wide searches keep going past unreadable folders and links that point outside the checkout.
-- Fix stale test results and Jest dependency records when a test command exits without writing a new report. If the report path is a symlink, `bktest run` warns and leaves it in place.
-- Show why a [Jest dependency upload](./docs/jest.md#upload-dependencies) failed: print Test Engine's reason in the job log and add a warning annotation to the build.
-- Track nested Jest configs and TypeScript configs as shared dependencies so changes can rerun affected suites.
-- Let Jest suites [replace the default shared files and track environment variables](./docs/jest.md#set-shared-inputs) for dependency-based test selection.
-- ⚠️ **BREAKING:** Rename `BUILDKITE_TEST_ENGINE_RECORD_DEPENDENCIES` to `BUILDKITE_TEST_ENGINE_UPLOAD_DEPENDENCIES` and stop recording Jest dependencies outside Buildkite. Set the new name only on the branches your suite's [OIDC policy trusts](./docs/jest.md#upload-dependencies), and update `buildkite-test-collector` at the same time.
+- Add experimental `--selection-strategy result_history` to `bktest run` and `bktest plan` to skip tests that previously passed with the same inputs.
+- Fix stale test results when a test command exits without writing a new report.
+- Upload [Jest dependencies](./docs/jest.md#upload-dependencies) to Test Engine. The experimental `BUILDKITE_TEST_ENGINE_RECORD_DEPENDENCIES` is now `BUILDKITE_TEST_ENGINE_UPLOAD_DEPENDENCIES`.
 
 ## 3.10.0 - 2026-12-17
 - Highlight failed tests instead of skipped tests in Buildkite job logs and keep failures from separate `bktest` runs in the same job distinct.
-- Add opt-in [Jest dependency recording](./docs/jest.md#record-dependencies). `bktest run` keeps local recordings on disk and [uploads dependency maps](./docs/jest.md#upload-dependencies) on eligible Buildkite jobs without changing which tests run.
+- Add experimental [Jest dependency recording](./docs/jest.md#record-dependencies), disabled by default. `bktest run` combines local records across attempts, keeping the final outcome and whether any attempt failed; this does not enable dependency-based test selection.
 
 ## 3.9.0 - 2026-12-15
 - Recover work from lost pool workers sooner by reducing the default lease lifetime from ten minutes to three. [Configure the lifetime](./docs/pool-run.md#choose-a-lease-lifetime) if workers need more time to recover from network interruptions.

@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -26,8 +27,8 @@ var globalEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // FingerprintDependencies evaluates repository-relative keys for a new build.
 // Missing answers must count as changed, never as matching an absent file.
-func FingerprintDependencies(root string, keys []string) map[string]string {
-	s := newSnapshot(root)
+func FingerprintDependencies(root, command string, keys []string) map[string]string {
+	s := newSnapshot(root, command)
 	defer s.close()
 	return s.values(keys)
 }
@@ -45,22 +46,27 @@ func (s *snapshot) values(keys []string) map[string]string {
 	return values
 }
 
-// Cache each key, including failed lookups, across receipts in one build.
+// Cache each key, including failed lookups, across records in one build.
 type snapshot struct {
+	root      string
 	repo      *os.Root
+	command   string
 	cache     map[string]string
 	globalEnv []string
 	globFS    *globFilesystem
 	globPaths func() ([]string, error)
 }
 
-func newSnapshot(root string) *snapshot {
+func newSnapshot(root, command string) *snapshot {
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
 	repo, _ := os.OpenRoot(root) // An unavailable checkout yields no answers.
 	globalEnv := strings.FieldsFunc(os.Getenv("BUILDKITE_TEST_ENGINE_DEPENDENCY_GLOBAL_ENV"), func(r rune) bool {
 		return r == ',' || unicode.IsSpace(r)
 	})
 	return &snapshot{
-		repo: repo, cache: make(map[string]string), globalEnv: globalEnv,
+		root: root, repo: repo, command: command, cache: make(map[string]string), globalEnv: globalEnv,
 	}
 }
 
@@ -80,12 +86,29 @@ func (s *snapshot) lookup(key string) string {
 }
 
 func (s *snapshot) fingerprint(key string) string {
-	if key == "runtime:node" {
+	switch key {
+	case "runtime:node":
 		version, err := exec.Command("node", "-p", "process.versions.node").Output()
 		if err != nil {
 			return ""
 		}
 		return strings.TrimSpace(string(version))
+	case "run:cwd":
+		// Packages in one suite can have test files with the same relative path.
+		cwd, err := os.Getwd()
+		if err != nil {
+			return ""
+		}
+		if cwd, err = filepath.EvalSymlinks(cwd); err != nil {
+			return ""
+		}
+		dir, err := filepath.Rel(s.root, cwd)
+		if err != nil {
+			return ""
+		}
+		return textID(filepath.ToSlash(dir))
+	case "run:command":
+		return textID(s.command)
 	}
 	kind, name, ok := strings.Cut(key, ":")
 	if kind == "env" && ok {
@@ -160,6 +183,10 @@ func (s *snapshot) fingerprint(key string) string {
 	default:
 		return ""
 	}
+}
+
+func textID(text string) string {
+	return gitBlobID(strings.NewReader(text), int64(len(text)))
 }
 
 // Match git hash-object --stdin even for generated files and checkouts without Git.

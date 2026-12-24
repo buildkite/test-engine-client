@@ -51,7 +51,7 @@ func Run(ctx context.Context, cfg *config.Config, testListFilename string) error
 	}
 	defer drainRelay()
 
-	configureJestRecording(cfg)
+	limitJestRecordingToUploads(cfg)
 	testRunner, err := runner.DetectRunner(cfg)
 	if err != nil {
 		return err
@@ -733,6 +733,7 @@ func fetchOrCreateTestPlan(ctx context.Context, apiClient *api.Client, cfg *conf
 			printPlanningSummary(os.Stderr, resolved, source, cfg)
 		}
 	}()
+	inputs := dependencyPlanInputs(ctx, apiClient, cfg)
 	debug.Println("Fetching test plan")
 
 	// Fetch the plan from the server's cache.
@@ -743,7 +744,7 @@ func fetchOrCreateTestPlan(ctx context.Context, apiClient *api.Client, cfg *conf
 	} else if err == nil {
 		debug.Println("No test plan found, creating a new plan")
 		source = sourceCreateResponse
-		resolved, raw, err = requestTestPlan(ctx, cfg, testTargets, apiClient, testRunner)
+		resolved, raw, err = requestTestPlan(ctx, cfg, testTargets, apiClient, testRunner, inputs)
 	}
 	if err != nil {
 		if handledErr := handlePlanError(cfg, err); handledErr != nil {

@@ -11,25 +11,16 @@ import (
 )
 
 // FetchDependencyKeys returns an empty slice only when the suite has no matching records.
-func (c *Client) FetchDependencyKeys(ctx context.Context, suiteSlug, variant, locationPrefix string) ([]string, error) {
+func (c *Client) FetchDependencyKeys(ctx context.Context, suiteSlug, locationPrefix string) ([]string, error) {
 	endpoint := fmt.Sprintf("%s/v2/analytics/organizations/%s/suites/%s/dependency_map/keys",
 		strings.TrimRight(c.ServerBaseURL, "/"), url.PathEscape(c.OrganizationSlug), url.PathEscape(suiteSlug))
-	query := url.Values{}
-	if variant != "" {
-		query.Set("variant", variant)
-	}
 	if locationPrefix != "" {
-		query.Set("location_prefix", locationPrefix)
+		endpoint += "?" + url.Values{"location_prefix": {locationPrefix}}.Encode()
 	}
-	if len(query) > 0 {
-		endpoint += "?" + query.Encode()
-	}
-
 	var result struct {
 		Keys []string `json:"keys"`
 	}
-	_, err := c.doJSONWithRetry(ctx, httpRequest{Method: http.MethodGet, URL: endpoint}, &result)
-	if err != nil {
+	if _, err := c.doJSONWithRetry(ctx, httpRequest{Method: http.MethodGet, URL: endpoint}, &result); err != nil {
 		return nil, fmt.Errorf("fetching dependency keys: %w", err)
 	}
 	// JSON null in a string slice decodes as an empty string.
