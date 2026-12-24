@@ -218,8 +218,7 @@ func countManualSelectionEntries(list string) int {
 // variants) are also coerced to nil. This is defence-in-depth against a
 // recurring foot-gun: pipelines that set BUILDKITE_TEST_ENGINE_SELECTION_STRATEGY
 // to a human-readable "turn it off" value get a confusing 400 from the
-// server, which only accepts the strict allowlist (random, manual,
-// rspec_changed_files, xgboost). See TE-5641 / TE-5638 for context. Every
+// server, which only accepts its own allowlist. See TE-5641 / TE-5638 for context. Every
 // other value, including typos, is still forwarded verbatim so the backend
 // remains authoritative for strategy validation.
 func buildSelectionParams(strategy string, params map[string]string) *api.SelectionParams {

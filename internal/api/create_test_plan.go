@@ -56,28 +56,7 @@ type TestPlanParams struct {
 	Metadata       map[string]string    `json:"metadata,omitempty"`
 }
 
-// CreateTestPlan creates a test plan from the server.
-// ErrRetryTimeout is returned if the client failed to communicate with the server after exceeding the retry limit.
-func (c Client) CreateTestPlan(ctx context.Context, suiteSlug string, params TestPlanParams) (plan.TestPlan, error) {
-	postURL := fmt.Sprintf("%s/v2/analytics/organizations/%s/suites/%s/test_plan", c.ServerBaseURL, c.OrganizationSlug, suiteSlug)
-
-	var testPlan plan.TestPlan
-	_, err := c.doJSONWithRetry(ctx, httpRequest{
-		Method: http.MethodPost,
-		URL:    postURL,
-		Body:   params,
-	}, &testPlan)
-	if err != nil {
-		return plan.TestPlan{}, err
-	}
-
-	return testPlan, nil
-}
-
-// CreateTestPlanRaw is like CreateTestPlan but also returns the raw JSON
-// response body from the server, unmodified. Callers that want to surface the
-// server's exact response (rather than a re-marshalled struct) use the raw
-// bytes, and use the decoded plan for control-flow decisions.
+// CreateTestPlanRaw returns the decoded plan and the server's unmodified JSON response.
 // ErrRetryTimeout is returned if the client failed to communicate with the server after exceeding the retry limit.
 func (c Client) CreateTestPlanRaw(ctx context.Context, suiteSlug string, params TestPlanParams) (plan.TestPlan, json.RawMessage, error) {
 	postURL := fmt.Sprintf("%s/v2/analytics/organizations/%s/suites/%s/test_plan", c.ServerBaseURL, c.OrganizationSlug, suiteSlug)

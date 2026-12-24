@@ -37,7 +37,7 @@ func TestFetchDependencyKeysErrors(t *testing.T) {
 			}))
 			defer server.Close()
 			client := NewClient(ClientConfig{ServerBaseURL: server.URL, OrganizationSlug: "org"})
-			keys, err := client.FetchDependencyKeys(t.Context(), "suite", "", "")
+			keys, err := client.FetchDependencyKeys(t.Context(), "suite", "")
 			require.Error(t, err)
 			assert.Nil(t, keys)
 		})
