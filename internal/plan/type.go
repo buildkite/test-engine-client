@@ -77,6 +77,7 @@ type SelectionMetadata struct {
 	DurationProportionCutoff *float64                    `json:"duration_proportion_cutoff,omitempty"`
 	EffectiveCount           *int                        `json:"effective_count,omitempty"`
 	SkippedReason            *string                     `json:"skipped_reason,omitempty"`
+	ReasonCounts             map[string]int              `json:"reason_counts,omitempty"`
 	DurationEstimates        *SelectionDurationEstimates `json:"duration_estimates,omitempty"`
 }
 

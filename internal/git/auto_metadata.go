@@ -88,15 +88,15 @@ func ResolveBaseBranch(ctx context.Context, runner GitRunner, explicit string, r
 // Returns a map of metadata keys to values. Skips keys that cannot be
 // collected (e.g. if not in a git repo). Does not error on git failures;
 // returns partial results with warnings logged via debug.Printf.
-func CollectPlanMetadata(ctx context.Context, runner GitRunner, baseBranch string) map[string]string {
+func CollectPlanMetadata(ctx context.Context, runner GitRunner, baseBranch string, includeDiff bool) map[string]string {
 	metadata := make(map[string]string)
 
 	// Phase 1: Commit metadata via git log -1 --format=...
 	// Reuses MetadataFormat from metadata.go for consistency with backfill.
 	collectCommitMetadata(ctx, runner, metadata)
 
-	// Phase 2: Diff fields against base branch (only if base branch is resolved)
-	if baseBranch != "" {
+	// The base branch is useful context even when no diff is requested.
+	if includeDiff && baseBranch != "" {
 		collectDiffMetadata(ctx, runner, baseBranch, metadata)
 	}
 

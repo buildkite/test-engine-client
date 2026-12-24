@@ -51,6 +51,7 @@ func Run(ctx context.Context, cfg *config.Config, testListFilename string) error
 	}
 	defer drainRelay()
 
+	configureJestRecording(cfg)
 	testRunner, err := runner.DetectRunner(cfg)
 	if err != nil {
 		return err
@@ -129,6 +130,9 @@ func Run(ctx context.Context, cfg *config.Config, testListFilename string) error
 	printReport(runResult, testPlan.SkippedTests, testRunner.Name(), err, statusMsg)
 	if !testPlan.Fallback {
 		sendMetadata(ctx, apiClient, cfg, timeline, runResult.Statistics())
+	}
+	if uploadErr := uploadDependencies(ctx, apiClient, cfg, &runResult, locationPrefix); uploadErr != nil {
+		reportDependencyUploadFailure(ctx, cfg, uploadErr)
 	}
 
 	if !assignedTests && err == nil {
@@ -648,7 +652,10 @@ func runTestsWithRetry(ctx context.Context, apiClient *api.Client, cfg *config.C
 			runErr = err
 		}
 
-		uploadResults(ctx, apiClient, cfg, testRunner, attemptCount > 0)
+		clearFailed := errors.Is(runErr, runner.ErrClearResultFile)
+		if !clearFailed {
+			uploadResults(ctx, apiClient, cfg, testRunner, attemptCount > 0)
+		}
 
 		if attemptCount == 0 {
 			*timeline = append(*timeline, api.Timeline{
@@ -667,7 +674,7 @@ func runTestsWithRetry(ctx context.Context, apiClient *api.Client, cfg *config.C
 		// retrying the failed tests, so the run is terminal. Test files that
 		// failed to run, such as files that didn't load, still error the run,
 		// but the other files' failed tests are retried.
-		if !runResult.Retryable() {
+		if clearFailed || !runResult.Retryable() {
 			return *runResult, runErr
 		}
 
@@ -730,61 +737,30 @@ func fetchOrCreateTestPlan(ctx context.Context, apiClient *api.Client, cfg *conf
 
 	// Fetch the plan from the server's cache.
 	cachedPlan, raw, err := apiClient.FetchTestPlanRaw(ctx, cfg.SuiteSlug, cfg.Identifier, cfg.JobRetryCount)
-
-	if err != nil {
-		if handledErr := handleError(err); handledErr != nil {
-			return plan.TestPlan{}, nil, handledErr
-		}
-		return plan.CreateFallbackPlan(testTargets, cfg.Parallelism), nil, nil
-	}
-
 	if cachedPlan != nil {
-		// The server can return an "error" plan indicated by an empty task list (i.e. `{"tasks": {}}`).
-		// In this case, we should create a fallback plan. A selection that
-		// matched no tests is not an error: there is nothing to run.
-		if len(cachedPlan.Tasks) == 0 && !cachedPlan.SelectedNothing() {
-			warnErrorPlan()
-			return plan.CreateFallbackPlan(testTargets, cfg.Parallelism), nil, nil
-		}
-
 		debug.Printf("Test plan found. Identifier: %q", cfg.Identifier)
-		return *cachedPlan, raw, nil
+		resolved = *cachedPlan
+	} else if err == nil {
+		debug.Println("No test plan found, creating a new plan")
+		source = sourceCreateResponse
+		resolved, raw, err = requestTestPlan(ctx, cfg, testTargets, apiClient, testRunner)
 	}
-
-	debug.Println("No test plan found, creating a new plan")
-	source = sourceCreateResponse
-
-	autoCollectGitMetadata(ctx, cfg, newGitRunner())
-
-	// If the cache is empty, create a new plan.
-	params, err := createRequestParam(ctx, cfg, testTargets, *apiClient, testRunner)
 	if err != nil {
-		if handledErr := handleError(err); handledErr != nil {
+		if handledErr := handlePlanError(cfg, err); handledErr != nil {
 			return plan.TestPlan{}, nil, handledErr
 		}
 		return plan.CreateFallbackPlan(testTargets, cfg.Parallelism), nil, nil
 	}
 
-	debug.Println("Creating test plan")
-	testPlan, raw, err := apiClient.CreateTestPlanRaw(ctx, cfg.SuiteSlug, params)
-
-	if err != nil {
-		if handledErr := handleError(err); handledErr != nil {
-			return plan.TestPlan{}, nil, handledErr
-		}
-		return plan.CreateFallbackPlan(testTargets, cfg.Parallelism), nil, nil
-	}
-
-	// The server can return an "error" plan indicated by an empty task list (i.e. `{"tasks": {}}`).
-	// In this case, we should create a fallback plan. A selection that
-	// matched no tests is not an error: there is nothing to run.
-	if len(testPlan.Tasks) == 0 && !testPlan.SelectedNothing() {
+	if emptyPlan(cfg, resolved) {
 		warnErrorPlan()
 		return plan.CreateFallbackPlan(testTargets, cfg.Parallelism), nil, nil
 	}
 
-	debug.Printf("Test plan created. Identifier: %q", cfg.Identifier)
-	return testPlan, raw, nil
+	if cachedPlan == nil {
+		debug.Printf("Test plan created. Identifier: %q", cfg.Identifier)
+	}
+	return resolved, raw, nil
 }
 
 // writeRunPlan writes the server response, or the actual local fallback split.

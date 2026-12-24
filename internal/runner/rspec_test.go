@@ -527,7 +527,7 @@ func TestRspecGetExamples_WithSharedExamples(t *testing.T) {
 }
 
 func TestParseNativeRSpecReport(t *testing.T) {
-	got, err := ParseNativeReport("rspec-json", []byte(`{"examples":[
+	got, _, err := ParsePoolReport("rspec-json", []byte(`{"examples":[
 		{"id":"./spec/owning_spec.rb[1:1]","file_path":"./spec/shared.rb","line_number":12,"description":"works","full_description":"Shared works","status":"pending"},
 		{"file_path":"./spec/fallback_spec.rb","line_number":7,"description":"fails","full_description":"Fallback fails","status":"failed"}
 	],"summary":{"example_count":2,"errors_outside_of_examples_count":1}}`))
@@ -541,7 +541,7 @@ func TestParseNativeRSpecReport(t *testing.T) {
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("parsed report (-want +got):\n%s", diff)
 	}
-	if _, err := ParseNativeReport("not-rspec-json", []byte(`{"examples":[],"summary":{"example_count":0}}`)); err == nil {
+	if _, _, err := ParsePoolReport("not-rspec-json", []byte(`{"examples":[],"summary":{"example_count":0}}`)); err == nil {
 		t.Fatal("unsupported report format accepted")
 	}
 }

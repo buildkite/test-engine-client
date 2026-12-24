@@ -4,11 +4,11 @@ import (
 	"context"
 	"math"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/kballard/go-shellquote"
+	"github.com/buildkite/test-engine-client/v3/internal/runnerplugin"
+	"github.com/buildkite/test-engine-client/v3/internal/runners"
 )
 
 const schedulerOIDCClaims = "organization_id,pipeline_id,build_id,job_id"
@@ -44,12 +44,12 @@ func (c *Config) validatePoolAPI() bool {
 	return true
 }
 
-func (c *Config) supportsPoolCommand() bool {
-	return c.TestRunner == "jest" || c.TestRunner == "playwright" || c.TestRunner == "pytest" || c.TestRunner == "vitest"
-}
-
-func (c *Config) SupportsPoolPlanning() bool {
-	return c.TestRunner == "rspec" || c.supportsPoolCommand()
+func (c *Config) PoolPlanningError() string {
+	p := runners.PoolSupport(c.TestRunner)
+	if !p.Command && !p.Persistent {
+		return "pool planning requires " + runners.PoolRunnerNames(func(p runnerplugin.PoolSupport) bool { return p.Command || p.Persistent })
+	}
+	return ""
 }
 
 // ValidateForPoolPlan does not require static-plan identifiers, lane sizing or
@@ -99,15 +99,12 @@ func (c *Config) ValidateForPoolPlan() error {
 	if c.PipelineSlug == "" {
 		c.errs.appendFieldError("BUILDKITE_PIPELINE_SLUG", "must not be blank")
 	}
-	if !c.SupportsPoolPlanning() {
-		c.errs.appendFieldError("BUILDKITE_TEST_ENGINE_TEST_RUNNER", "pool planning requires rspec, jest, playwright, pytest or vitest")
+	if msg := c.PoolPlanningError(); msg != "" {
+		c.errs.appendFieldError("BUILDKITE_TEST_ENGINE_TEST_RUNNER", "%s", msg)
 	}
-	// A Playwright example is one test in one project, but its file:line runs
-	// the test in every project, so pools only lease Playwright files.
-	if c.TestRunner == "playwright" && c.SplitByExample {
-		c.errs.appendFieldError("BUILDKITE_TEST_ENGINE_SPLIT_BY_EXAMPLE", "split by example is not supported for Playwright pools")
+	if msg := runners.PoolSupport(c.TestRunner).PlanSplitError; c.SplitByExample && msg != "" {
+		c.errs.appendFieldError("BUILDKITE_TEST_ENGINE_SPLIT_BY_EXAMPLE", "%s", msg)
 	}
-	c.validateVitestPoolSplit()
 	if c.TagFilters != "" {
 		c.errs.appendFieldError("BUILDKITE_TEST_ENGINE_TAG_FILTERS", "tag filtering is not supported for test pools")
 	}
@@ -139,53 +136,51 @@ func (c *Config) validatePoolWorker() error {
 
 // ValidateForPoolExec only allows the runners that have a persistent runner.
 func (c *Config) ValidateForPoolExec() error {
-	if c.TestRunner != "rspec" && c.TestRunner != "pytest" {
-		c.errs.appendFieldError("BUILDKITE_TEST_ENGINE_TEST_RUNNER", "a persistent runner after -- requires rspec or pytest; omit it to run jest, playwright or vitest with the test command")
+	p := runners.PoolSupport(c.TestRunner)
+	if !p.Persistent {
+		workers := runners.PoolRunnerNames(func(p runnerplugin.PoolSupport) bool { return p.Persistent })
+		commands := runners.PoolRunnerNames(func(p runnerplugin.PoolSupport) bool { return p.Command && !p.Persistent })
+		c.errs.appendFieldError("BUILDKITE_TEST_ENGINE_TEST_RUNNER", "a persistent runner after -- requires %s; omit it to run %s with the test command", workers, commands)
 	}
 	c.PersistentRunner = true
 	if c.RunnerCount < 1 {
 		c.errs.appendFieldError("--runner-count / BUILDKITE_TEST_ENGINE_RUNNER_COUNT", "must be at least 1")
 	}
-	// buildkite-pytest reports buildkite-test-collector's JSON, so pytest
-	// tests are planned with its scopes. A command with --junit-xml asks for
-	// JUnit scopes, which wouldn't match.
-	if c.TestRunner == "pytest" {
-		for field, command := range map[string]string{"BUILDKITE_TEST_ENGINE_TEST_CMD": c.TestCommand, "BUILDKITE_TEST_ENGINE_RETRY_CMD": c.RetryCommand} {
-			if strings.Contains(command, "--junit-xml") {
-				c.errs.appendFieldError(field, "buildkite-pytest reports JSON; remove --junit-xml")
-			}
-		}
-	}
+	c.validatePoolCommands(p, true)
 	return c.validatePoolWorker()
 }
 
-func (c *Config) validateVitestPoolSplit() {
-	if c.TestRunner == "vitest" && c.SplitByExample {
-		c.errs.appendFieldError("BUILDKITE_TEST_ENGINE_SPLIT_BY_EXAMPLE", "split by example is not supported for Vitest pools")
+func (c *Config) validatePoolCommands(p runnerplugin.PoolSupport, persistent bool) {
+	if p.CommandError == nil {
+		return
+	}
+	if msg := p.CommandError(c.TestCommand, persistent); msg != "" {
+		c.errs.appendFieldError("BUILDKITE_TEST_ENGINE_TEST_CMD", "%s", msg)
+	}
+	if msg := p.CommandError(c.RetryCommand, persistent); msg != "" {
+		c.errs.appendFieldError("BUILDKITE_TEST_ENGINE_RETRY_CMD", "%s", msg)
 	}
 }
 
 // ValidateForPoolConsume also checks what running the test command needs, and
 // resolves the collector upload token like bktec run.
 func (c *Config) ValidateForPoolConsume() error {
-	if !c.supportsPoolCommand() {
-		c.errs.appendFieldError("BUILDKITE_TEST_ENGINE_TEST_RUNNER", "running the test command per lease requires jest, playwright, pytest or vitest; pass a persistent runner after -- for rspec")
+	p := runners.PoolSupport(c.TestRunner)
+	if !p.Command {
+		commands := runners.PoolRunnerNames(func(p runnerplugin.PoolSupport) bool { return p.Command })
+		workers := runners.PoolRunnerNames(func(p runnerplugin.PoolSupport) bool { return p.Persistent && !p.Command })
+		c.errs.appendFieldError("BUILDKITE_TEST_ENGINE_TEST_RUNNER", "running the test command per lease requires %s; pass a persistent runner after -- for %s", commands, workers)
 	}
-	c.validateVitestPoolSplit()
+	if c.SplitByExample && p.CommandSplitError != "" {
+		c.errs.appendFieldError("BUILDKITE_TEST_ENGINE_SPLIT_BY_EXAMPLE", "%s", p.CommandSplitError)
+	}
 	if c.RunnerCount != 1 {
 		c.errs.appendFieldError("--runner-count / BUILDKITE_TEST_ENGINE_RUNNER_COUNT", "requires a persistent runner after --")
 	}
-	// Like bktec run, pytest writes its report to a temporary file by default.
-	if c.ResultPath == "" && c.TestRunner != "pytest" {
+	if c.ResultPath == "" && p.RequiresResultPath {
 		c.errs.appendFieldError("BUILDKITE_TEST_ENGINE_RESULT_PATH", "must not be blank")
 	}
-	if c.TestRunner == "pytest" {
-		for field, command := range map[string]string{"BUILDKITE_TEST_ENGINE_TEST_CMD": c.TestCommand, "BUILDKITE_TEST_ENGINE_RETRY_CMD": c.RetryCommand} {
-			if pytestStopsEarly(command) {
-				c.errs.appendFieldError(field, "pool run doesn't support pytest options that stop at a failure, such as -x, --maxfail or --stepwise")
-			}
-		}
-	}
+	c.validatePoolCommands(p, false)
 	if err := c.validatePoolWorker(); err != nil {
 		return err
 	}
@@ -194,22 +189,4 @@ func (c *Config) ValidateForPoolConsume() error {
 		return c.errs
 	}
 	return nil
-}
-
-// pytestStopsEarly reports whether a pytest command stops at a failure. The
-// tests it doesn't run are missing from the report, so their leased files
-// would pass.
-func pytestStopsEarly(command string) bool {
-	words, err := shellquote.Split(command)
-	if err != nil {
-		return false
-	}
-	return slices.ContainsFunc(words, func(word string) bool {
-		option, _, _ := strings.Cut(word, "=")
-		switch option {
-		case "-x", "--exitfirst", "--maxfail", "--sw", "--stepwise", "--sw-skip", "--stepwise-skip":
-			return true
-		}
-		return false
-	})
 }

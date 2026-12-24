@@ -67,7 +67,8 @@ func TestPoolResultsSharedExampleBelongsToOwningSpec(t *testing.T) {
 	if got := r.final(); !reflect.DeepEqual(got, []api.AttemptResult{{AttemptID: "shared", Result: "passed"}, {AttemptID: "spell", Result: "passed"}}) {
 		t.Fatalf("shared example marked both attempts errored: %v", got)
 	}
-	if matchesReportedTest(plan.TestCase{Format: "file", Path: "spec/specs_with_shared_examples_spec.rb"}, runner.ReportedTest{Selector: "spec/specs_with_shared_examples_spec.rb.old"}) {
+	r.absorb(tests[:1], []int{0}, false, poolReport(`[{"id":"spec/specs_with_shared_examples_spec.rb.old[1:1]","file_path":"spec/specs_with_shared_examples_spec.rb.old","status":"passed"}]`, 1, 0))
+	if r.final()[0].Result != "errored" {
 		t.Fatal("matched an unrelated file prefix")
 	}
 }
@@ -220,7 +221,7 @@ func TestPoolSummaryKeepsSameNamedExamplesWithDifferentRunnableIDs(t *testing.T)
 		{TestCase: plan.TestCase{Identifier: "spec/a_spec.rb[1:1]", Path: "spec/a_spec.rb[1:1]", Scope: "Suite", Name: "same name"}, Selector: "spec/a_spec.rb"},
 		{TestCase: plan.TestCase{Identifier: "spec/a_spec.rb[1:2]", Path: "spec/a_spec.rb[1:2]", Scope: "Suite", Name: "same name"}, Selector: "spec/a_spec.rb"},
 	}
-	if reportedTestKey(tests[0]) == reportedTestKey(tests[1]) {
+	if tests[0].Key() == tests[1].Key() {
 		t.Fatal("distinct runnable examples share a summary key")
 	}
 }
@@ -396,6 +397,7 @@ func TestPoolResultsPlaywrightRetryRunsEveryProject(t *testing.T) {
 		{"failing project passes, another fails", report("a.spec.js alpha unexpected", "a.spec.js beta expected"), nil, "failed"},
 		{"another project fails but is muted", report("a.spec.js alpha unexpected", "a.spec.js beta expected"), []plan.TestCase{{Scope: " alpha  t", Name: "t"}}, "passed"},
 		{"every project passes", report("a.spec.js alpha expected", "a.spec.js beta expected"), nil, "passed"},
+		{"another project cannot satisfy the retry", report("a.spec.js alpha expected"), nil, "errored"},
 		{"setup fails", report("auth.setup.js setup unexpected", "a.spec.js alpha expected", "a.spec.js beta expected"), nil, "errored"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

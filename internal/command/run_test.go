@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -490,7 +491,7 @@ func TestRun_VitestRetryExitZeroWithRemainingFailures(t *testing.T) {
 			retryScript := `cp retry.json "$1"`
 			switch tc.status {
 			case "missing":
-				retryScript = `rm "$1"`
+				retryScript = `:`
 			case "invalid":
 				retryScript = `printf 'invalid JSON' > "$1"`
 			}
@@ -509,6 +510,9 @@ func TestRun_VitestRetryExitZeroWithRemainingFailures(t *testing.T) {
 				ServerBaseURL: server.URL, Identifier: "plan", OrganizationSlug: "org", SuiteSlug: "suite", Parallelism: 1,
 			}
 			err := Run(context.Background(), cfg, "")
+			if tc.status == "missing" {
+				require.NoFileExists(t, cfg.ResultPath)
+			}
 			// A retry that exits zero is not proof that a failed test passed.
 			if tc.status == "passed" || tc.muted {
 				require.NoError(t, err)
@@ -520,6 +524,41 @@ func TestRun_VitestRetryExitZeroWithRemainingFailures(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunRetriesWithSymlinkedReport(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	report := fmt.Sprintf(`{"testResults":[{"name":%q,"assertionResults":[{"status":"failed","title":"fails"}]}]}`, filepath.Join(dir, "a.spec.js"))
+	require.NoError(t, os.WriteFile("first.json", []byte(report), 0600))
+	passed := strings.Replace(report, `"failed"`, `"passed"`, 1)
+	require.NoError(t, os.WriteFile("retry.json", []byte(passed), 0600))
+	testRunner := runner.NewVitest(runner.RunnerConfig{
+		ResultPath:       "report.json",
+		TestCommand:      `sh -c 'ln -s first.json "$1"' sh {{resultPath}}`,
+		RetryTestCommand: `sh -c 'test -L "$1" && test -f "$1" && cp retry.json "$1"' sh {{resultPath}} {{testNamePattern}}`,
+	})
+	var uploads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/uploads", r.URL.Path)
+		uploads.Add(1)
+		fmt.Fprint(w, `{}`)
+	}))
+	defer server.Close()
+	client := api.NewClient(api.ClientConfig{UploadBaseURL: server.URL})
+	cfg := &config.Config{TestRunner: "vitest", UploadResults: true, UploadToken: "test-token"}
+	cases := []plan.TestCase{{Path: "a.spec.js"}}
+	var timeline []api.Timeline
+	getStderr := captureStderr(t)
+
+	_, err := runTestsWithRetry(t.Context(), client, cfg, testRunner, &cases, 2, nil, &timeline, false, false)
+
+	assert.Contains(t, getStderr(), `Warning: report path "report.json" is a symlink`)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, uploads.Load())
+	got, err := os.ReadFile("first.json")
+	require.NoError(t, err)
+	assert.Equal(t, passed, string(got))
 }
 
 func TestRun_PlaywrightSkippedTests(t *testing.T) {

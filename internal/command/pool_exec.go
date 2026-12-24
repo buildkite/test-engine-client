@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/buildkite/test-engine-client/v3/internal/api"
@@ -361,7 +362,55 @@ func poolWork(ctx context.Context, cfg *config.Config, files string, retries int
 	if retry != nil {
 		defer retry.releaseGranted(pool.ID)
 	}
+	if cfg.JobRetryCount == 0 && cfg.NodeIndex >= 0 {
+		scheduler = &idleScheduler{Client: client, index: cfg.NodeIndex, exit: make(chan struct{})}
+	}
 	return runPoolRunners(ctx, scheduler, pool, retries, cfg.JobRetryCount, max(cfg.RunnerCount, 1), leaseLog, run, checkJob)
+}
+
+// runnerScheduler serializes acquisitions across runners. Count each grant
+// before another poll can start, through reporting and joining its prefetch.
+// The shared heartbeat set drops leases too early to tell us this.
+type idleScheduler struct {
+	*api.Client
+	index  int
+	active atomic.Int64
+	exit   chan struct{}
+	legacy bool
+}
+
+func (s *idleScheduler) AcquireLease(ctx context.Context, poolID string) (api.LeaseResponse, error) {
+	select {
+	case <-s.exit:
+		// A runner queued behind the final poll must not request more work.
+		var response api.LeaseResponse
+		response.Pool.State = "consuming"
+		return response, nil
+	default:
+	}
+	var response api.LeaseResponse
+	var err error
+	if !s.legacy && s.active.Load() == 0 {
+		// Include retries and rate-limit waits in the Scheduler's exit window.
+		start := time.Now()
+		response, err = s.AcquireIdleLease(ctx, poolID, s.index)
+		var refused *api.LeaseHTTPError
+		switch {
+		case errors.As(err, &refused) && refused.Status == http.StatusUnprocessableEntity &&
+			refused.Message == "request body may contain only lease_ttl_seconds":
+			s.legacy = true
+			response, err = s.Client.AcquireLease(ctx, poolID)
+		case err == nil && response.Lease == nil && response.Pool.State == "consuming" &&
+			response.WorkerAction == "exit" && time.Since(start) < 30*time.Second:
+			close(s.exit)
+		}
+	} else {
+		response, err = s.Client.AcquireLease(ctx, poolID)
+	}
+	if err == nil && response.Lease != nil {
+		s.active.Add(1)
+	}
+	return response, err
 }
 
 // jobRetryScheduler leases for a retried Buildkite job. While the pool's
@@ -405,11 +454,21 @@ func (r *jobRetryScheduler) AcquireLease(ctx context.Context, poolID string) (ap
 	if err != nil || response.Lease != nil || !r.originalRun {
 		return response, err
 	}
-	// Check again whether the original run is over before the next empty lease.
-	r.originalRun = false
 	if response.Pool.State != "consumed" {
-		return response, nil
+		// Another job may have reopened the pool between polls. Only
+		// GetPool distinguishes that retry round from the original run.
+		pool, err := r.GetPool(ctx, poolID)
+		if err != nil {
+			return response, err
+		}
+		retryActive := pool.State == "consuming" && pool.Retried != nil && *pool.Retried
+		if pool.State != "consumed" && !retryActive {
+			// Older servers omit retried. Probe again on the next acquisition.
+			r.originalRun = pool.Retried != nil
+			return response, nil
+		}
 	}
+	r.originalRun = false
 	if retryResponse, ok, err := r.acquireRetryLocked(ctx, poolID); ok || err != nil {
 		return retryResponse, err
 	}
@@ -586,6 +645,11 @@ func runPoolRunners(ctx context.Context, client poolScheduler, pool api.Pool, re
 	programstatus.Working("Running tests")
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	idle, _ := client.(*idleScheduler)
+	var exit <-chan struct{}
+	if idle != nil {
+		exit = idle.exit
+	}
 	var prefetchSlot chan struct{}
 	if runners > 1 {
 		client = newRunnerScheduler(client)
@@ -597,6 +661,10 @@ func runPoolRunners(ctx context.Context, client poolScheduler, pool api.Pool, re
 	for i := range sources {
 		sourceCtx, sourceCancel := context.WithCancel(workCtx)
 		source := newPoolSource(sourceCancel)
+		source.exit = exit
+		if idle != nil {
+			source.active = &idle.active
+		}
 		source.runner, source.runnerCount = i, runners
 		source.prefetchSlot = prefetchSlot
 		source.stopJob = cancel
@@ -651,6 +719,12 @@ func runPoolRunners(ctx context.Context, client poolScheduler, pool api.Pool, re
 	// Execution and accounting failures must not be masked by a successful
 	// Scheduler outcome. Attempt failures alone defer to the job's contribution.
 	// Retried jobs also need the check for terminal failures in retry ancestors.
+	select {
+	case <-exit:
+		// The Scheduler has already cleared this job's reported attempts.
+		return errors.Join(err, sourceErr)
+	default:
+	}
 	if err == nil && sourceErr == nil && checkJob != nil && (jobRetryCount > 0 || failed > 0 || errored > 0) {
 		participated, checkErr := checkJob(ctx)
 		var unavailable *api.NotFoundError

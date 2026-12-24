@@ -414,6 +414,28 @@ func TestPrintSplitSummary_Placeholder(t *testing.T) {
 	}
 }
 
+func TestSelectionReasonCounts(t *testing.T) {
+	var p TestPlan
+	if err := json.Unmarshal([]byte(`{"selection":{"strategy":"result_history","applied":true,"selected_count":46,"candidate_count":100,
+		"reason_counts":{"failed_with_same_dependencies":2,"dependency_changed":32,"incomplete_record":3,
+		"not_recorded":8,"future_reason\nnext":1,"unused":0}}}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	PrintSelectionSummary(&buf, p, nil)
+	assertSummary(t, buf.String(), []string{`  Selection reasons:
+    32 dependency changed
+     8 not previously recorded
+     3 incomplete record
+     2 previously failed with the same dependencies
+     1 "future_reason\nnext"`}, []string{"unused"})
+
+	p.Selection.ReasonCounts = map[string]int{"not_recorded": 0}
+	buf.Reset()
+	PrintSelectionSummary(&buf, p, nil)
+	assertSummary(t, buf.String(), nil, []string{"Selection reasons:"})
+}
+
 func TestSelectionReasonBoundedAndEscaped(t *testing.T) {
 	reason := "no_model\n+++ forged\x1b" + strings.Repeat("x", 1000)
 	p := TestPlan{Selection: &SelectionMetadata{SkippedReason: &reason}}

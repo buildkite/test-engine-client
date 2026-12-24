@@ -2,12 +2,12 @@ package command
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/buildkite/test-engine-client/v3/internal/api"
 	"github.com/buildkite/test-engine-client/v3/internal/plan"
 	"github.com/buildkite/test-engine-client/v3/internal/runner"
 	"github.com/buildkite/test-engine-client/v3/internal/runnerexec"
+	"github.com/buildkite/test-engine-client/v3/internal/runnerplugin"
 )
 
 // poolResults is lease-local: runner batches never contain Scheduler IDs.
@@ -32,32 +32,6 @@ func newPoolResults(attempts []api.LeaseAttempt, muted []plan.TestCase) *poolRes
 	return r
 }
 
-func matchesReportedTest(dispatched plan.TestCase, reported runner.ReportedTest) bool {
-	if dispatched.Format == plan.TestCaseFormatExample && (dispatched.Scope != "" || dispatched.Name != "") {
-		if dispatched.Scope != reported.TestCase.Scope || dispatched.Name != reported.TestCase.Name {
-			return false
-		}
-		// Runners without test IDs, such as Jest, can repeat a name across files.
-		if reported.TestCase.Identifier == "" && dispatched.Path != "" {
-			return dispatched.Path == reported.TestCase.Path
-		}
-		return true
-	}
-	target := dispatched.Path
-	if dispatched.Format == plan.TestCaseFormatExample && dispatched.Identifier != "" {
-		target = dispatched.Identifier
-	}
-	if dispatched.Format == plan.TestCaseFormatSelector {
-		target = dispatched.Value
-	}
-	target = strings.TrimPrefix(target, "./")
-	if dispatched.Format != plan.TestCaseFormatExample {
-		if target != "" && target == reported.Selector {
-			return true
-		}
-	}
-	return target != "" && (target == reported.TestCase.Identifier || target == reported.TestCase.Path || target == reported.Location)
-}
 func (r *poolResults) isMuted(test plan.TestCase) bool {
 	for _, m := range r.muted {
 		if m.Name == test.Name && m.Scope == test.Scope {
@@ -82,7 +56,7 @@ func (r *poolResults) absorb(tests []plan.TestCase, owners []int, retry bool, re
 		bad()
 		return nil, nil
 	}
-	report, err := runner.ParseNativeReport(result.ReportFormat, result.Report)
+	report, handler, err := runner.ParsePoolReport(result.ReportFormat, result.Report)
 	if err != nil {
 		bad()
 		return nil, nil
@@ -97,16 +71,7 @@ func (r *poolResults) absorb(tests []plan.TestCase, owners []int, retry bool, re
 	for _, file := range report.ErroredFiles {
 		matched := false
 		for i, dispatched := range tests {
-			target := dispatched.Path
-			if dispatched.Format == plan.TestCaseFormatSelector {
-				target = dispatched.Value
-			}
-			// A pytest example's path is its node ID, so its file is the part
-			// before "::". Other runners' example paths don't contain "::".
-			if dispatched.Format == plan.TestCaseFormatExample {
-				target, _, _ = strings.Cut(target, "::")
-			}
-			if strings.TrimPrefix(target, "./") == file {
+			if handler.MatchesFile(dispatched, file) {
 				r.reportErrors[owners[i]] = true
 				erroredFile[i] = true
 				matched = true
@@ -132,77 +97,54 @@ func (r *poolResults) absorb(tests []plan.TestCase, owners []int, retry bool, re
 	}
 	seen := make([]bool, len(tests))
 	keys := map[string]bool{}
-	rspecRetry := retry && result.ReportFormat == "rspec-json"
+results:
 	for _, test := range report.Tests {
-		key := reportedTestKey(test)
+		key := test.Key()
 		if key == "" || keys[key] {
 			bad()
 			continue
 		}
 		keys[key] = true
-		match := -1
+		match, related := -1, -1
 		for i, dispatched := range tests {
-			// Retry IDs come from the previous report, not from the Scheduler's plan.
-			if rspecRetry && dispatched.Format == plan.TestCaseFormatExample && dispatched.Identifier != "" && test.TestCase.Identifier != "" {
-				if strings.TrimPrefix(dispatched.Identifier, "./") != test.TestCase.Identifier {
-					continue
+			switch handler.MatchTest(dispatched, test, retry) {
+			case runnerplugin.DirectMatch:
+				if match != -1 {
+					bad()
+					continue results
 				}
-			} else if !matchesReportedTest(dispatched, test) {
-				continue
+				match = i
+			case runnerplugin.RelatedMatch:
+				if related == -1 {
+					related = owners[i]
+				}
 			}
-			if match != -1 {
-				match = -2
-				break
-			}
-			match = i
 		}
-		if match == -1 && report.UnselectedTests {
-			// Playwright reruns a retried test's file:line in every project, so
-			// every project's run counts toward the retried test's attempt.
-			owner := -1
-			if retry {
-				for i, dispatched := range tests {
-					if dispatched.Path == test.TestCase.Path {
-						owner = owners[i]
-						break
-					}
-				}
+		switch {
+		case match >= 0:
+			// A skipped retry can't clear the original failure.
+			if !retry || test.Status != runner.TestStatusSkipped {
+				seen[match] = true
+				r.reported[owners[match]][key] = test
 			}
-			switch {
-			case owner >= 0:
-				if test.Status != runner.TestStatusSkipped {
-					r.reported[owner][key] = test
-				}
-			case test.Status == runner.TestStatusFailed:
-				// Playwright also runs its setup projects' tests with every
-				// command. A failed one errors the batch, because the tests that
-				// depend on it skip.
+		case related >= 0:
+			if test.Status != runner.TestStatusSkipped {
+				r.reported[related][key] = test
+			}
+		case report.UnselectedTests:
+			// A failed prerequisite can cause all its dependents to skip.
+			if test.Status == runner.TestStatusFailed {
 				for _, i := range owners {
 					r.reportErrors[i] = true
 				}
 			}
-			continue
-		}
-		// Runners that retry by name can report tests that weren't retried: Jest
-		// reports the other tests in each file as skipped, and runs same-named
-		// tests in other files. Every retried test must still be reported.
-		if match == -1 && retry {
-			continue
-		}
-		if match < 0 {
+		case !retry:
+			// Only retry filters may include unrelated tests.
 			bad()
-			continue
 		}
-		// A retried test that didn't run, such as one Jest's name pattern missed,
-		// must not pass.
-		if retry && test.Status == runner.TestStatusSkipped {
-			continue
-		}
-		seen[match] = true
-		r.reported[owners[match]][key] = test
 	}
 	for i, test := range tests {
-		if !seen[i] && (test.Format == plan.TestCaseFormatExample || result.ReportFormat == "vitest-json") {
+		if !seen[i] && (test.Format == plan.TestCaseFormatExample || report.RequireFileResults) {
 			r.broken[owners[i]] = true
 		}
 	}

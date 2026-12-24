@@ -82,7 +82,7 @@ func TestJestRecordingRuntime(t *testing.T) {
 		{"invalid config", `unknown()`, "", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("BUILDKITE_TEST_ENGINE_RECORD_DEPENDENCIES", "1")
+			t.Setenv("BUILDKITE_TEST_ENGINE_UPLOAD_DEPENDENCIES", "1")
 			if err := os.WriteFile(config, []byte("module.exports = "+tc.config), 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -692,7 +692,7 @@ func TestParseNativeJestReport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := ParseNativeReport("jest-json", []byte(`{"testResults":[
+	got, _, err := ParsePoolReport("jest-json", []byte(`{"testResults":[
 		{"name":"`+workDir+`/src/a.test.js","status":"failed","assertionResults":[
 			{"title":"adds","ancestorTitles":["math","sum"],"status":"failed","location":{"line":3,"column":5}},
 			{"title":"each","ancestorTitles":[],"status":"failed"},
@@ -716,7 +716,7 @@ func TestParseNativeJestReport(t *testing.T) {
 
 	// A file that fails without a failed test, such as one that didn't load,
 	// failed outside its tests. Other files are unaffected.
-	got, err = ParseNativeReport("jest-json", []byte(`{"numRuntimeErrorTestSuites":2,"testResults":[
+	got, _, err = ParsePoolReport("jest-json", []byte(`{"numRuntimeErrorTestSuites":2,"testResults":[
 		{"name":"c.test.js","status":"failed","assertionResults":[{"title":"t","ancestorTitles":[],"status":"passed"}]},
 		{"name":"d.test.js","status":"failed","assertionResults":[]},
 		{"name":"e.test.js","status":"passed","assertionResults":[{"title":"t","ancestorTitles":[],"status":"passed"}]}
@@ -728,7 +728,7 @@ func TestParseNativeJestReport(t *testing.T) {
 	// A file whose tests failed can also fail outside them, such as in an
 	// afterAll hook. Jest counts it but doesn't name it, so the whole report
 	// errors rather than losing the error.
-	got, err = ParseNativeReport("jest-json", []byte(`{"numRuntimeErrorTestSuites":1,"testResults":[
+	got, _, err = ParsePoolReport("jest-json", []byte(`{"numRuntimeErrorTestSuites":1,"testResults":[
 		{"name":"f.test.js","status":"failed","assertionResults":[{"title":"t","ancestorTitles":[],"status":"failed"}]},
 		{"name":"g.test.js","status":"failed","assertionResults":[{"title":"t","ancestorTitles":[],"status":"failed"}]}
 	]}`))
@@ -737,7 +737,7 @@ func TestParseNativeJestReport(t *testing.T) {
 	}
 
 	for _, invalid := range []string{`{}`, `{"testResults":[{"name":"c.test.js","assertionResults":[{"title":"t","status":"focused"}]}]}`} {
-		if _, err := ParseNativeReport("jest-json", []byte(invalid)); err == nil {
+		if _, _, err := ParsePoolReport("jest-json", []byte(invalid)); err == nil {
 			t.Errorf("accepted invalid report %s", invalid)
 		}
 	}

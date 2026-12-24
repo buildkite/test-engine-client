@@ -1,9 +1,11 @@
 package plan
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -66,6 +68,7 @@ func PrintSelectionSummary(w io.Writer, p TestPlan, requested map[string]string)
 		}
 		fmt.Fprintf(w, "  Selected: %s of %s test selectors\n", selected, eligible)
 	}
+	printSelectionReasons(w, s.ReasonCounts)
 	for _, param := range []struct {
 		name  string
 		value any
@@ -99,6 +102,36 @@ func PrintSelectionSummary(w io.Writer, p TestPlan, requested map[string]string)
 		fmt.Fprintf(w, "  Effective count: %d\n", *s.EffectiveCount)
 	}
 	printSelectionDurationSummary(w, s)
+}
+
+func printSelectionReasons(w io.Writer, counts map[string]int) {
+	var reasons []string
+	for reason, count := range counts {
+		if count > 0 {
+			reasons = append(reasons, reason)
+		}
+	}
+	if len(reasons) == 0 {
+		return
+	}
+	slices.SortFunc(reasons, func(a, b string) int {
+		return cmp.Or(cmp.Compare(counts[b], counts[a]), cmp.Compare(a, b))
+	})
+	labels := map[string]string{
+		"dependency_changed":            "dependency changed",
+		"not_recorded":                  "not previously recorded",
+		"incomplete_record":             "incomplete record",
+		"failed_with_same_dependencies": "previously failed with the same dependencies",
+	}
+	fmt.Fprintln(w, "  Selection reasons:")
+	width := len(strconv.Itoa(counts[reasons[0]]))
+	for _, reason := range reasons {
+		label, ok := labels[reason]
+		if !ok {
+			label = boundedSelectionText(reason)
+		}
+		fmt.Fprintf(w, "    %*d %s\n", width, counts[reason], label)
+	}
 }
 
 func printSelectionDurationSummary(w io.Writer, s *SelectionMetadata) {

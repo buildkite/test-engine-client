@@ -77,8 +77,8 @@ func ResolvePool(ctx context.Context, cfg *config.Config, testFileList string, c
 // poolPlanRequest discovers the tests and builds the request that creates or
 // reuses the pool for cfg.PoolKey.
 func poolPlanRequest(ctx context.Context, cfg *config.Config, testFileList string, client *api.Client) (api.PoolPlanParams, error) {
-	if !cfg.SupportsPoolPlanning() {
-		return api.PoolPlanParams{}, fmt.Errorf("pool planning requires the rspec, jest, playwright, pytest or vitest runner")
+	if msg := cfg.PoolPlanningError(); msg != "" {
+		return api.PoolPlanParams{}, errors.New(msg)
 	}
 	printRequested(os.Stderr, cfg)
 	for dimension, budget := range cfg.PoolLeaseCosts {

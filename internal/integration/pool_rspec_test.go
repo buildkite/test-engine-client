@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -160,11 +161,28 @@ func TestPoolRSpec(t *testing.T) {
 	cfg := config.New()
 	cfg.PoolID, cfg.SuiteSlug, cfg.OrganizationSlug = "pool", "suite", "org"
 	cfg.ServerBaseURL, cfg.AccessToken, cfg.OIDC = server.URL, "header.payload.signature", false
+	// The persistent worker runs retries itself. The retry command would
+	// make the tomato example pass if the host ran it instead.
+	runs := filepath.Join(t.TempDir(), "tomato-runs")
+	t.Setenv("TOMATO_RUNS", runs)
+	cfg.TestRunner, cfg.TestCommand, cfg.RetryCommand = "rspec", "unused", "env RETRY=true rspec"
+	if err := cfg.ValidateForPoolExec(); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	err = command.PoolExec(ctx, &cfg, "", []string{"ruby", "-I", filepath.Join(root, "lib"), filepath.Join(root, "exe/buildkite-rspec"), "--format", "documentation"}, 0, runnerexec.Options{StartupTimeout: 5 * time.Second, BatchTimeout: 5 * time.Second, ShutdownTimeout: 5 * time.Second})
+	err = command.PoolExec(ctx, &cfg, "", []string{"ruby", "-I", filepath.Join(root, "lib"), filepath.Join(root, "exe/buildkite-rspec"), "--format", "documentation"}, 1, runnerexec.Options{StartupTimeout: 5 * time.Second, BatchTimeout: 5 * time.Second, ShutdownTimeout: 5 * time.Second})
 	if err == nil || err.Error() != "pool execution: passed attempts: 2; failed attempts: 2; errored attempts: 1" {
 		t.Fatalf("unexpected pool outcome: %v", err)
+	}
+	log, err := os.ReadFile(runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both the file lease and the example lease retry the same failure once.
+	pids := strings.Fields(string(log))
+	if len(pids) != 4 || len(slices.Compact(pids)) != 1 {
+		t.Fatalf("expected four executions in one worker, got PIDs %q", log)
 	}
 	mu.Lock()
 	defer mu.Unlock()
