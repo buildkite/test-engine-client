@@ -3,6 +3,9 @@
 package runners
 
 import (
+	"slices"
+	"strings"
+
 	"github.com/buildkite/test-engine-client/v3/internal/runnerplugin"
 	"github.com/buildkite/test-engine-client/v3/internal/runners/cucumber"
 	"github.com/buildkite/test-engine-client/v3/internal/runners/custom"
@@ -27,4 +30,37 @@ var Builtin = map[string]func() runnerplugin.Handler{
 	"pytest":     pytest.New,
 	"rspec":      rspec.New,
 	"vitest":     vitest.New,
+}
+
+func PoolSupport(name string) runnerplugin.PoolSupport {
+	if newHandler := Builtin[name]; newHandler != nil {
+		if h, ok := newHandler().(runnerplugin.PoolRunner); ok {
+			return h.PoolSupport()
+		}
+	}
+	return runnerplugin.PoolSupport{}
+}
+
+// PoolRunnerNames builds CLI diagnostics from the capabilities used for
+// validation. List persistent-only runners first, as in pool plan.
+func PoolRunnerNames(include func(runnerplugin.PoolSupport) bool) string {
+	var workers, commands []string
+	for name := range Builtin {
+		p := PoolSupport(name)
+		if !include(p) {
+			continue
+		}
+		if p.Command {
+			commands = append(commands, name)
+		} else if p.Persistent {
+			workers = append(workers, name)
+		}
+	}
+	slices.Sort(workers)
+	slices.Sort(commands)
+	names := append(workers, commands...)
+	if len(names) < 2 {
+		return strings.Join(names, "")
+	}
+	return strings.Join(names[:len(names)-1], ", ") + " or " + names[len(names)-1]
 }

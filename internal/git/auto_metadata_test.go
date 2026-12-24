@@ -235,7 +235,7 @@ func TestCollectPlanMetadata_HappyPath(t *testing.T) {
 		},
 	}
 
-	got := CollectPlanMetadata(context.Background(), runner, "origin/main")
+	got := CollectPlanMetadata(context.Background(), runner, "origin/main", true)
 
 	want := map[string]string{
 		"commit_sha":      "abc123",
@@ -275,7 +275,7 @@ func TestCollectPlanMetadata_NoBaseBranch(t *testing.T) {
 		},
 	}
 
-	got := CollectPlanMetadata(context.Background(), runner, "")
+	got := CollectPlanMetadata(context.Background(), runner, "", true)
 
 	// No base branch: diff fields, base_branch, parent_shas (root commit),
 	// pipeline_slug, and build_uuid should all be absent.
@@ -310,7 +310,7 @@ func TestCollectPlanMetadata_DiffFails(t *testing.T) {
 		},
 	}
 
-	got := CollectPlanMetadata(context.Background(), runner, "origin/main")
+	got := CollectPlanMetadata(context.Background(), runner, "origin/main", true)
 
 	// Diff commands all fail (missing from FakeGitRunner), so diff fields
 	// are absent. Commit metadata and context fields should still be present.
@@ -349,7 +349,7 @@ func TestCollectPlanMetadata_LogFails(t *testing.T) {
 		},
 	}
 
-	got := CollectPlanMetadata(context.Background(), runner, "origin/main")
+	got := CollectPlanMetadata(context.Background(), runner, "origin/main", true)
 
 	// Git log fails, so commit metadata is absent. Diff and context fields
 	// should still be present.
@@ -381,7 +381,7 @@ func TestCollectPlanMetadata_DetachedHeadFallsToBuildkiteBranch(t *testing.T) {
 		},
 	}
 
-	got := CollectPlanMetadata(context.Background(), runner, "")
+	got := CollectPlanMetadata(context.Background(), runner, "", true)
 
 	want := map[string]string{
 		"commit_sha":      "abc123",
@@ -415,7 +415,7 @@ func TestCollectPlanMetadata_DetachedHeadNoBuildkiteBranch(t *testing.T) {
 		},
 	}
 
-	got := CollectPlanMetadata(context.Background(), runner, "")
+	got := CollectPlanMetadata(context.Background(), runner, "", true)
 
 	want := map[string]string{
 		"commit_sha":      "abc123",
@@ -526,7 +526,7 @@ func TestCollectPlanMetadata_TrailingNewline(t *testing.T) {
 		},
 	}
 
-	got := CollectPlanMetadata(context.Background(), runner, "")
+	got := CollectPlanMetadata(context.Background(), runner, "", true)
 
 	want := map[string]string{
 		"commit_sha":      "abc123",
@@ -566,7 +566,7 @@ func TestCollectPlanMetadata_MultilineMessage(t *testing.T) {
 		},
 	}
 
-	got := CollectPlanMetadata(context.Background(), runner, "")
+	got := CollectPlanMetadata(context.Background(), runner, "", true)
 
 	want := map[string]string{
 		"commit_sha":      "abc123",
@@ -599,7 +599,7 @@ func TestCollectPlanMetadata_EnvVarsPopulated(t *testing.T) {
 		},
 	}
 
-	got := CollectPlanMetadata(context.Background(), runner, "")
+	got := CollectPlanMetadata(context.Background(), runner, "", true)
 
 	want := map[string]string{
 		"commit_sha":      "abc123",
@@ -639,7 +639,7 @@ func TestCollectPlanMetadata_EmptyDiffOutput(t *testing.T) {
 		},
 	}
 
-	got := CollectPlanMetadata(context.Background(), runner, "origin/main")
+	got := CollectPlanMetadata(context.Background(), runner, "origin/main", true)
 
 	// Empty diffs are omitted by mergeNonEmpty. Commit metadata and context
 	// fields should still be present.

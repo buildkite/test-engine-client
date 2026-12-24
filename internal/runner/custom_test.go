@@ -238,10 +238,11 @@ func TestCustom_Run_TestFailedWithXMLResult(t *testing.T) {
 
 func TestCustom_Run_TestFailedWithJSONResult(t *testing.T) {
 	changeCwd(t, "./testdata/custom")
+	resultPath := filepath.Join(t.TempDir(), "report.json")
 	custom, err := NewCustom(RunnerConfig{
-		TestCommand:     "bats {{testExamples}}",
+		TestCommand:     fmt.Sprintf(`sh -c 'cp test-result.json "$1" && shift && exec bats "$@"' sh %q {{testExamples}}`, resultPath),
 		TestFilePattern: "tests/**/*.bats",
-		ResultPath:      "./test-result.json",
+		ResultPath:      resultPath,
 	})
 
 	if err != nil {

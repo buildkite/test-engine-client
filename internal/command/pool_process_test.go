@@ -96,6 +96,9 @@ func TestPoolPersistentChild(t *testing.T) {
 		case "wait":
 			time.Sleep(time.Millisecond)
 		case "done":
+			if mode == "shutdown crash" {
+				os.Exit(19)
+			}
 			if mode == "success" && batches != 3 {
 				t.Fatalf("batches=%d", batches)
 			}
@@ -601,6 +604,83 @@ func TestJobRetrySchedulerLeasesRetriesWhenOriginalRunEnds(t *testing.T) {
 	}
 }
 
+func TestJobRetrySchedulerPollsAfterEmptyLease(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		pool   string
+		legacy bool
+	}{
+		{"original run ends", `{"id":"p","state":"consumed","retried":false}`, false},
+		{"missed consumed", `{"id":"p","state":"consuming","retried":true}`, false},
+		{"older server", `{"id":"p","state":"consuming"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests []string
+			ordinary, polls := 0, 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch strings.TrimPrefix(r.URL.Path, "/v2/organizations/org/test-scheduler/pools/p") {
+				case "/leases/retry":
+					requests = append(requests, "retry")
+					if len(requests) == 1 {
+						w.WriteHeader(http.StatusConflict)
+						fmt.Fprint(w, `{"code":"ORIGINAL_RUN_ACTIVE"}`)
+						return
+					}
+				case "/leases":
+					requests = append(requests, "ordinary")
+					ordinary++
+					if ordinary != 3 {
+						fmt.Fprint(w, `{"lease":null,"pool":{"id":"p","state":"consuming"}}`)
+						return
+					}
+				case "":
+					requests = append(requests, "show")
+					polls++
+					if polls <= 2 {
+						fmt.Fprint(w, `{"id":"p","state":"consuming","retried":false}`)
+					} else {
+						fmt.Fprint(w, tc.pool)
+					}
+					return
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+					return
+				}
+				fmt.Fprintf(w, `{"lease":{"id":%q},"pool":{"id":"p","state":"consuming"}}`, r.Header.Get("Idempotency-Key"))
+			}))
+			defer server.Close()
+			scheduler := &jobRetryScheduler{Client: api.NewClient(api.ClientConfig{ServerBaseURL: server.URL, OrganizationSlug: "org"})}
+			acquire := func() *api.Lease {
+				t.Helper()
+				response, err := scheduler.AcquireLease(t.Context(), "p")
+				if err != nil || response.Pool.State != "consuming" {
+					t.Fatalf("response=%+v err=%v", response, err)
+				}
+				return response.Lease
+			}
+			for range 2 {
+				if acquire() != nil {
+					t.Fatalf("expected two empty leases, got %v", requests)
+				}
+			}
+			if lease := acquire(); lease == nil || lease.Retry {
+				t.Fatalf("expected ordinary work, got %v", requests)
+			}
+			lease := acquire()
+			if tc.legacy {
+				if lease != nil {
+					t.Fatal("expected an empty lease before probing again")
+				}
+				lease = acquire()
+			}
+			want := []string{"retry", "ordinary", "show", "ordinary", "show", "ordinary", "ordinary", "show", "retry"}
+			if lease == nil || !lease.Retry || !slices.Equal(requests, want) {
+				t.Fatalf("expected retry work after %v, got %v", want, requests)
+			}
+		})
+	}
+}
+
 func TestPoolExecUsesDedicatedSchedulerAndReusesSnapshot(t *testing.T) {
 	gets := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -923,6 +1003,7 @@ func TestPoolExecExitStatusDistinguishesFailedAttemptsAndRunnerErrors(t *testing
 		localRetries    int
 		wantJobChecks   int
 		completionError bool
+		idleExit        bool
 		participated    bool
 		wantError       string
 		wantExplanation bool
@@ -937,6 +1018,9 @@ func TestPoolExecExitStatusDistinguishesFailedAttemptsAndRunnerErrors(t *testing
 		{name: "passing job retry with ancestor failure", mode: "pass", result: "passed", jobStatus: 200, jobRetryCount: 1, participated: true, wantJobChecks: 1, wantCode: 1},
 		{name: "local recovery with ancestor failure", mode: "retry", result: "passed", jobStatus: 200, jobRetryCount: 2, localRetries: 1, participated: true, wantJobChecks: 1, wantCode: 1},
 		{name: "failed then recovered elsewhere", mode: "failure", result: "failed", jobStatus: 200, wantJobChecks: 1, wantExplanation: true},
+		{name: "idle exit after recovery", mode: "failure", result: "failed", jobStatus: 200, idleExit: true, wantExplanation: true},
+		{name: "idle exit cannot hide runner failure", mode: "shutdown crash", result: "failed", jobStatus: 200, idleExit: true, wantCode: 19},
+		{name: "idle exit cannot hide reporting failure", mode: "pass", result: "passed", jobStatus: 200, idleExit: true, completionError: true, wantCode: 16, wantError: "Scheduler returned HTTP 403"},
 		{name: "errored then recovered elsewhere", mode: "unmapped", result: "errored", jobStatus: 200, wantJobChecks: 1, wantExplanation: true},
 		{name: "terminal failure", mode: "failure", result: "failed", jobStatus: 200, participated: true, wantJobChecks: 1, wantCode: 1},
 		{name: "terminal error", mode: "unmapped", result: "errored", jobStatus: 200, participated: true, wantJobChecks: 1, wantCode: 1},
@@ -961,8 +1045,22 @@ func TestPoolExecExitStatusDistinguishesFailedAttemptsAndRunnerErrors(t *testing
 					fmt.Fprintf(w, `{"pool":{"id":"existing","state":"consumed"},"job":{"id":"job","participated_in_terminal_failure":%t},"message":"forbidden"}`, tc.participated)
 				case r.Method == http.MethodPost && r.URL.Path == base+"/leases":
 					acquisitions++
+					var body map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+					}
+					// The second request prefetches alongside completion.
+					if tc.jobRetryCount == 0 && acquisitions != 2 {
+						if body["job_idle"] != true || body["parallel_job_index"] != float64(0) {
+							t.Errorf("expected idle poll for job zero, got %v", body)
+						}
+					} else if len(body) != 1 || body["lease_ttl_seconds"] == nil {
+						t.Errorf("unexpected prefetch or retry fields: %v", body)
+					}
 					if acquisitions == 1 {
 						fmt.Fprintf(w, `{"lease":{"id":%q,"expires_at":%q,"attempts":[{"id":"attempt","selector_type":"test_plan_test_case_v1","selector":{"format":"file","path":"a"}}]},"pool":{"state":"consuming"}}`, r.Header.Get("Idempotency-Key"), time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano))
+					} else if tc.idleExit && acquisitions <= 3 {
+						fmt.Fprint(w, `{"lease":null,"pool":{"id":"existing","state":"consuming"},"worker_action":"exit"}`)
 					} else {
 						fmt.Fprint(w, `{"lease":null,"pool":{"state":"consumed"}}`)
 					}
@@ -1024,6 +1122,9 @@ func TestPoolExecExitStatusDistinguishesFailedAttemptsAndRunnerErrors(t *testing
 			}
 			if jobChecks != tc.wantJobChecks {
 				t.Errorf("job checks=%d, want %d", jobChecks, tc.wantJobChecks)
+			}
+			if tc.idleExit && !tc.completionError && acquisitions != 3 {
+				t.Errorf("got %d acquisitions, want grant, prefetch and idle poll", acquisitions)
 			}
 			var coded cli.ExitCoder
 			var child *exec.ExitError

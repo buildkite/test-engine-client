@@ -374,7 +374,7 @@ func (c *Client) doJSONWithRetry(ctx context.Context, reqOptions httpRequest, v 
 	if v != nil && len(responseBody) > 0 {
 		err = json.Unmarshal(responseBody, v)
 		if err != nil {
-			return nil, fmt.Errorf("parsing response: %w", err)
+			return resp, fmt.Errorf("parsing response: %w", err)
 		}
 	}
 

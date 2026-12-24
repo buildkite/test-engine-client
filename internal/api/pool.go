@@ -25,6 +25,7 @@ import (
 type Pool struct {
 	ID          string          `json:"id"`
 	State       string          `json:"state"`
+	Retried     *bool           `json:"retried,omitempty"`
 	Parallelism *int            `json:"parallelism,omitempty"`
 	MutedTests  []plan.TestCase `json:"muted_tests"`
 	Error       *struct {

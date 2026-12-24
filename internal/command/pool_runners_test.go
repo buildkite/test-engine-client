@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -23,6 +25,135 @@ import (
 	"github.com/buildkite/test-engine-client/v3/internal/plan"
 	"github.com/buildkite/test-engine-client/v3/internal/runnerexec"
 )
+
+// Use the real lease client with a virtual clock for polling and retries.
+type poolTransport func(*http.Request) (int, string)
+
+func (f poolTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	defer r.Body.Close()
+	status, body := f(r)
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestPoolIdlePoll(t *testing.T) {
+	const exit = `{"lease":null,"pool":{"id":"pool","state":"consuming"},"worker_action":"exit"}`
+	const wait = `{"lease":null,"pool":{"id":"pool","state":"consuming"}}`
+	for _, tc := range []struct {
+		name        string
+		firstStatus int
+		firstBody   string
+		secondBody  string
+		wantDelay   time.Duration
+	}{
+		{"no action", 200, wait, exit, 7 * time.Second},
+		{"rate limited then stale exit", 429, `{"reset":30,"worker_action":"exit"}`, exit, 37 * time.Second},
+		{"partial response then no action", 200, `{"worker_action":"exit","pool":{"state":1}}`, wait, 7 * time.Second},
+		{"older scheduler", 422, `{"message":"request body may contain only lease_ttl_seconds"}`, wait, 7 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				old := http.DefaultTransport
+				defer func() { http.DefaultTransport = old }()
+				calls := 0
+				http.DefaultTransport = poolTransport(func(r *http.Request) (int, string) {
+					calls++
+					var body map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+					}
+					want := map[string]any{"lease_ttl_seconds": float64(180)}
+					if tc.firstStatus != 422 || calls == 1 {
+						want["job_idle"], want["parallel_job_index"] = true, float64(4)
+					}
+					if !reflect.DeepEqual(body, want) {
+						t.Errorf("poll %d: %v, want %v", calls, body, want)
+					}
+					switch calls {
+					case 1:
+						return tc.firstStatus, tc.firstBody
+					case 2:
+						return 200, tc.secondBody
+					default:
+						return 200, `{"lease":null,"pool":{"state":"consumed"}}`
+					}
+				})
+				client := api.NewClient(api.ClientConfig{ServerBaseURL: "https://example.org", LeaseTTLSeconds: 180})
+				job := &idleScheduler{Client: client, index: 4, exit: make(chan struct{})}
+				start := time.Now()
+				err := runPoolRunners(t.Context(), job, api.Pool{ID: "pool", State: "consuming"}, 0, 0, 3, leaseLog, pollUntilDone, nil)
+				if elapsed := time.Since(start); err != nil || elapsed < tc.wantDelay || elapsed >= tc.wantDelay+time.Second {
+					t.Fatalf("elapsed %s, calls %d, err %v", elapsed, calls, err)
+				}
+			})
+		})
+	}
+}
+
+func pollUntilDone(ctx context.Context, s *poolSource) error {
+	s.Connected()
+	for ctx.Err() == nil {
+		batch, reason, err := s.Next()
+		if err != nil || reason != "" {
+			return err
+		}
+		if batch != nil {
+			if err := s.Dispatched(*batch); err != nil {
+				return err
+			}
+			passBatch(s, *batch)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return ctx.Err()
+}
+
+func TestPoolIdleExitWaitsForPrefetchAndReports(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old := http.DefaultTransport
+		defer func() { http.DefaultTransport = old }()
+		var reported atomic.Int32
+		polls := 0
+		var exited time.Time
+		http.DefaultTransport = poolTransport(func(r *http.Request) (int, string) {
+			if strings.HasSuffix(r.URL.Path, "/complete") {
+				time.Sleep(9 * time.Second)
+				reported.Add(1)
+				return 200, `{}`
+			}
+			polls++
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			idle := polls == 1 || reported.Load() == 2
+			if (body["job_idle"] == true) != idle || (!idle && len(body) != 1) {
+				t.Errorf("poll %d after %d reports: %v", polls, reported.Load(), body)
+			}
+			if polls <= 2 {
+				return 200, fmt.Sprintf(`{"worker_action":"exit","pool":{"state":"consuming"},"lease":{"id":%q,"expires_at":%q,"attempts":[{"id":"a","selector_type":"test_plan_test_case_v1","selector":{"format":"file","path":"a"}}]}}`, r.Header.Get("Idempotency-Key"), time.Now().Add(time.Minute).Format(time.RFC3339))
+			}
+			if idle {
+				exited = time.Now()
+			}
+			return 200, `{"lease":null,"worker_action":"exit","pool":{"state":"consuming"}}`
+		})
+		client := api.NewClient(api.ClientConfig{ServerBaseURL: "https://example.org"})
+		job := &idleScheduler{Client: client, exit: make(chan struct{})}
+		ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+		defer cancel()
+		run := func(ctx context.Context, s *poolSource) error {
+			// Let the first runner prefetch the second lease before its peer polls.
+			if s.runner == 1 {
+				time.Sleep(time.Second)
+			}
+			return pollUntilDone(ctx, s)
+		}
+		err := runPoolRunners(ctx, job, api.Pool{ID: "pool", State: "consuming"}, 0, 0, 2, leaseLog, run, nil)
+		if err != nil || reported.Load() != 2 || time.Since(exited) > time.Second {
+			t.Fatalf("reports=%d, delay after exit=%s, err=%v", reported.Load(), time.Since(exited), err)
+		}
+	})
+}
 
 // fakeBatchScheduler records shared heartbeats as "heartbeats <ids...>".
 type fakeBatchScheduler struct {
@@ -232,8 +363,16 @@ def record(name):
 	files := map[string]string{"pytest.ini": "[pytest]\n", "tests/record.py": record}
 	for _, name := range names {
 		body := fmt.Sprintf("from record import record\ndef test_it():\n    record(%q)\n", name)
-		if name == "crash" {
+		switch name {
+		case "crash":
 			body += "    os._exit(9)\nimport os\n"
+		case "flaky":
+			body += `    from pathlib import Path
+    marker = Path('first-run')
+    if not marker.exists():
+        marker.touch()
+        assert False
+`
 		}
 		files["tests/test_"+name+".py"] = body
 	}
@@ -296,7 +435,11 @@ def record(name):
 	cfg.PoolID, cfg.OrganizationSlug, cfg.SuiteSlug, cfg.TestRunner = "existing", "org", "suite", "pytest"
 	cfg.ServerBaseURL, cfg.AccessToken, cfg.OIDC = server.URL, "header.payload.signature", false
 	cfg.RunnerCount = 2
-	err := PoolExec(context.Background(), &cfg, "", []string{"python", "-m", "buildkite_test_collector.pytest_runner", "-p", "no:cacheprovider"}, 0,
+	cfg.TestCommand, cfg.RetryCommand = "unused-test", "unused-retry"
+	if err := cfg.ValidateForPoolExec(); err != nil {
+		t.Fatal(err)
+	}
+	err := PoolExec(context.Background(), &cfg, "", []string{"python", "-m", "buildkite_test_collector.pytest_runner", "-p", "no:cacheprovider"}, 1,
 		runnerexec.Options{StartupTimeout: 30 * time.Second, ShutdownTimeout: 10 * time.Second})
 
 	log, readErr := os.ReadFile(filepath.Join(dir, "workers.log"))
@@ -311,6 +454,19 @@ def record(name):
 	mu.Lock()
 	defer mu.Unlock()
 	return leased, completed, ran, err
+}
+
+func TestPytestPoolRetriesInWorker(t *testing.T) {
+	leased, completed, ran, err := pytestPool(t, []string{"flaky"}, "")
+	want := []api.AttemptResult{{AttemptID: "flaky", Result: "passed"}}
+	if err != nil || leased != 1 || !slices.Equal(completed["flaky"], want) || len(ran) != 1 {
+		t.Fatalf("leased=%d completed=%v workers=%v err=%v", leased, completed, ran, err)
+	}
+	for _, tests := range ran {
+		if !slices.Equal(tests, []string{"flaky", "flaky"}) {
+			t.Fatalf("expected the same worker to retry the failed test, got %v", ran)
+		}
+	}
 }
 
 // Each runner leases on its own, so when one crashes, the job's other runners

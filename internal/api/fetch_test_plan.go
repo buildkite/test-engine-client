@@ -22,12 +22,10 @@ func (c Client) FetchTestPlan(ctx context.Context, suiteSlug string, identifier 
 func (c Client) FetchTestPlanRaw(ctx context.Context, suiteSlug string, identifier string, jobRetryCount int) (*plan.TestPlan, json.RawMessage, error) {
 	url := fmt.Sprintf("%s/v2/analytics/organizations/%s/suites/%s/test_plan?identifier=%s&job_retry_count=%d", c.ServerBaseURL, c.OrganizationSlug, suiteSlug, identifier, jobRetryCount)
 
-	var raw json.RawMessage
-
-	_, err := c.doJSONWithRetry(ctx, httpRequest{
+	testPlan, raw, err := c.requestPlan(ctx, httpRequest{
 		Method: http.MethodGet,
 		URL:    url,
-	}, &raw)
+	})
 
 	if err != nil {
 		var notFoundErr *NotFoundError
@@ -37,13 +35,5 @@ func (c Client) FetchTestPlanRaw(ctx context.Context, suiteSlug string, identifi
 		return nil, nil, err
 	}
 
-	var testPlan plan.TestPlan
-	// Match doJSONWithRetry: an empty successful response leaves a zero plan,
-	// allowing run to use its existing empty-plan fallback.
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &testPlan); err != nil {
-			return nil, nil, fmt.Errorf("parsing test plan: %w", err)
-		}
-	}
 	return &testPlan, raw, nil
 }

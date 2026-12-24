@@ -160,6 +160,41 @@ func consumeTestLeases(t *testing.T, cfg config.Config, leases [][]api.LeaseAtte
 	return completed, uploads, err
 }
 
+func TestPoolConsumeDoesNotReuseSymlinkedReport(t *testing.T) {
+	t.Chdir(t.TempDir())
+	report := `{"testResults":[{"name":"a.test.js","status":"passed","assertionResults":[{"title":"works","status":"passed"}]}]}`
+	if err := os.WriteFile("previous.json", []byte(report), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("previous.json", "report.json"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.New()
+	cfg.TestRunner, cfg.ResultPath = "jest", "report.json"
+	cfg.TestCommand = `sh -c 'touch ran; exit 1' sh {{resultPath}}`
+	leases := [][]api.LeaseAttempt{{{
+		ID: "a", SelectorType: "test_plan_test_case_v1", Selector: plan.TestCase{Format: plan.TestCaseFormatSelector, Value: "a.test.js"},
+	}}}
+
+	completed, uploads, err := consumeTestLeases(t, cfg, leases, "", 0)
+
+	if want := []api.AttemptResult{{AttemptID: "a", Result: "errored"}}; err == nil || !reflect.DeepEqual(completed["lease-1"], want) {
+		t.Errorf("completed=%v err=%v, want errored lease", completed, err)
+	}
+	if uploads != 0 {
+		t.Errorf("uploads=%d, want 0", uploads)
+	}
+	if _, err := os.Stat("ran"); err != nil {
+		t.Errorf("test command did not run: %v", err)
+	}
+	if _, err := os.Lstat("report.json"); !os.IsNotExist(err) {
+		t.Errorf("stat report link: %v, want it removed", err)
+	}
+	if got, err := os.ReadFile("previous.json"); err != nil || string(got) != report {
+		t.Errorf("report target contents=%q err=%v, want %q", got, err, report)
+	}
+}
+
 func TestPoolConsumeVitest(t *testing.T) {
 	vitest, err := filepath.Abs(filepath.Join("..", "runner", "testdata", "node_modules", ".bin", "vitest"))
 	if err != nil {
@@ -538,12 +573,13 @@ func TestRunPoolCommandRequiresUsableReport(t *testing.T) {
 	for _, tc := range []struct {
 		name, script string
 		wantStatus   string
+		wroteReport  bool
 	}{
-		{"report with failures", `printf '%s' '{"testResults":[{"name":"a.test.js","status":"failed","assertionResults":[{"status":"failed","title":"t","ancestorTitles":[]}]}]}' > "$2"; exit 1`, "completed"},
-		{"no report", `exit 0`, "errored"},
+		{"report with failures", `printf '%s' '{"testResults":[{"name":"a.test.js","status":"failed","assertionResults":[{"status":"failed","title":"t","ancestorTitles":[]}]}]}' > "$2"; exit 1`, "completed", true},
+		{"no report", `exit 0`, "errored", false},
 		// Like bktec run, Jest failing outside its tests, such as on a coverage
 		// threshold, fails even when every test passed.
-		{"non-zero exit without failures", `printf '%s' '{"testResults":[{"name":"a.test.js","status":"passed","assertionResults":[{"status":"passed","title":"t","ancestorTitles":[]}]}]}' > "$2"; exit 1`, "errored"},
+		{"non-zero exit without failures", `printf '%s' '{"testResults":[{"name":"a.test.js","status":"passed","assertionResults":[{"status":"passed","title":"t","ancestorTitles":[]}]}]}' > "$2"; exit 1`, "errored", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resultPath := filepath.Join(t.TempDir(), "jest.json")
@@ -556,8 +592,12 @@ func TestRunPoolCommandRequiresUsableReport(t *testing.T) {
 				ResultPath:  resultPath,
 			})
 			batch := runnerexec.Batch{ID: "b_1", Tests: []plan.TestCase{{Format: plan.TestCaseFormatSelector, Value: "a.test.js"}}}
-			if got := runPoolCommand(context.Background(), testRunner, batch, false); got.Status != tc.wantStatus {
+			got, wroteReport := runPoolCommand(context.Background(), testRunner, batch, false)
+			if got.Status != tc.wantStatus {
 				t.Fatalf("status=%q, want %q", got.Status, tc.wantStatus)
+			}
+			if wroteReport != tc.wroteReport {
+				t.Errorf("wrote report=%t, want %t", wroteReport, tc.wroteReport)
 			}
 		})
 	}

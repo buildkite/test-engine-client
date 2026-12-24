@@ -14,15 +14,19 @@ import (
 	"github.com/kballard/go-shellquote"
 )
 
-type handler struct{}
+type handler struct{ runnerplugin.BatchMatcher }
 
 // New returns the Jest handler.
 func New() runnerplugin.Handler { return handler{} }
 
 var (
 	_ runnerplugin.AttemptInterpreter = handler{}
-	_ runnerplugin.BatchReportParser  = handler{}
+	_ runnerplugin.PoolRunner         = handler{}
 )
+
+func (handler) PoolSupport() runnerplugin.PoolSupport {
+	return runnerplugin.PoolSupport{Command: true, RequiresResultPath: true, ReportFormats: []string{"jest-json"}}
+}
 
 func (handler) Configure(request runnerplugin.ConfigureRequest) (runnerplugin.ConfigureResponse, error) {
 	c := request.Config
@@ -35,7 +39,11 @@ func (handler) Configure(request runnerplugin.ConfigureRequest) (runnerplugin.Co
 	}
 
 	if c.RetryTestCommand == "" {
-		c.RetryTestCommand = "npx jest --testNamePattern '{{testNamePattern}}' --json --testLocationInResults --outputFile {{resultPath}}"
+		files := ""
+		if request.FilterRetriesByFile {
+			files = "--runTestsByPath {{testExamples}} "
+		}
+		c.RetryTestCommand = "npx jest " + files + "--testNamePattern '{{testNamePattern}}' --json --testLocationInResults --outputFile {{resultPath}}"
 	}
 
 	return runnerplugin.ConfigureResponse{

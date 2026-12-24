@@ -42,8 +42,9 @@ type Lease struct {
 }
 
 type LeaseResponse struct {
-	Lease *Lease `json:"lease"`
-	Pool  struct {
+	WorkerAction string `json:"worker_action,omitempty"`
+	Lease        *Lease `json:"lease"`
+	Pool         struct {
 		ID    string `json:"id"`
 		State string `json:"state"`
 	} `json:"pool"`
@@ -62,8 +63,9 @@ const LeaseErrorCodeNotReplayable = "LEASE_NOT_REPLAYABLE"
 
 // LeaseHTTPError retains structured response details for ownership-loss decisions.
 type LeaseHTTPError struct {
-	Status int
-	Code   string
+	Status  int
+	Code    string
+	Message string
 }
 
 func (e *LeaseHTTPError) Error() string { return fmt.Sprintf("Scheduler returned HTTP %d", e.Status) }
@@ -80,7 +82,12 @@ const (
 // committed before the response was lost instead of leasing more attempts.
 // An empty response commits nothing, so every call starts with a new key.
 func (c *Client) AcquireLease(ctx context.Context, poolID string) (LeaseResponse, error) {
-	return c.acquireLease(ctx, poolID, "")
+	return c.acquireLease(ctx, poolID, "", nil)
+}
+
+// AcquireIdleLease polls for work on behalf of an otherwise idle job.
+func (c *Client) AcquireIdleLease(ctx context.Context, poolID string, index int) (LeaseResponse, error) {
+	return c.acquireLease(ctx, poolID, "", &index)
 }
 
 // AcquireRetryLease leases a retried job new attempts on failed entries that
@@ -88,13 +95,17 @@ func (c *Client) AcquireLease(ctx context.Context, poolID string) (LeaseResponse
 // retry ancestors from the token. The attempts heartbeat, complete and release
 // like any other lease.
 func (c *Client) AcquireRetryLease(ctx context.Context, poolID string) (LeaseResponse, error) {
-	return c.acquireLease(ctx, poolID, "/retry")
+	return c.acquireLease(ctx, poolID, "/retry", nil)
 }
 
-func (c *Client) acquireLease(ctx context.Context, poolID, operation string) (LeaseResponse, error) {
+func (c *Client) acquireLease(ctx context.Context, poolID, operation string, idleIndex *int) (LeaseResponse, error) {
 	var result LeaseResponse
 	key := uuid.NewV7().String()
-	err := c.leaseRequest(ctx, poolID, operation, &key, map[string]int{"lease_ttl_seconds": c.leaseTTLSeconds}, &result, true)
+	body := map[string]any{"lease_ttl_seconds": c.leaseTTLSeconds}
+	if idleIndex != nil {
+		body["job_idle"], body["parallel_job_index"] = true, *idleIndex
+	}
+	err := c.leaseRequest(ctx, poolID, operation, &key, body, &result, true)
 	if result.Lease != nil {
 		result.Lease.Retry = operation == "/retry"
 	}
@@ -211,19 +222,24 @@ func (c *Client) leaseRequest(ctx context.Context, poolID, operation string, ide
 				return nil
 			}
 			if resp.StatusCode == http.StatusOK && readErr == nil {
+				// A failed decode can leave a partial action or lease behind on retry.
+				if lease, ok := out.(*LeaseResponse); ok {
+					*lease = LeaseResponse{}
+				}
 				readErr = json.Unmarshal(raw, out)
 				if readErr == nil {
 					return nil
 				}
 			}
 			var responseError struct {
-				Code string `json:"code"`
+				Code    string `json:"code"`
+				Message string `json:"message"`
 			}
 			code := ""
 			if unmarshalErr := json.Unmarshal(raw, &responseError); unmarshalErr == nil {
 				code = responseError.Code
 			}
-			err = &LeaseHTTPError{Status: resp.StatusCode, Code: code}
+			err = &LeaseHTTPError{Status: resp.StatusCode, Code: code, Message: responseError.Message}
 			if readErr != nil {
 				err = readErr
 			}

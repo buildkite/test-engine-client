@@ -18,12 +18,20 @@ import (
 	"github.com/kballard/go-shellquote"
 )
 
-type handler struct{}
+type handler struct{ runnerplugin.BatchMatcher }
 
 // New returns the Vitest handler.
 func New() runnerplugin.Handler { return handler{} }
 
 var _ runnerplugin.AttemptInterpreter = handler{}
+
+func (handler) PoolSupport() runnerplugin.PoolSupport {
+	const splitError = "split by example is not supported for Vitest pools"
+	return runnerplugin.PoolSupport{
+		Command: true, RequiresResultPath: true, ReportFormats: []string{"vitest-json"},
+		PlanSplitError: splitError, CommandSplitError: splitError,
+	}
+}
 
 func (handler) Configure(request runnerplugin.ConfigureRequest) (runnerplugin.ConfigureResponse, error) {
 	c := request.Config
@@ -36,7 +44,11 @@ func (handler) Configure(request runnerplugin.ConfigureRequest) (runnerplugin.Co
 	}
 
 	if c.RetryTestCommand == "" {
-		c.RetryTestCommand = "npx vitest run --testNamePattern '{{testNamePattern}}' --reporter=default --reporter=json --outputFile {{resultPath}}"
+		files := ""
+		if request.FilterRetriesByFile {
+			files = "{{testExamples}} "
+		}
+		c.RetryTestCommand = "npx vitest run " + files + "--testNamePattern '{{testNamePattern}}' --reporter=default --reporter=json --outputFile {{resultPath}}"
 	}
 
 	return runnerplugin.ConfigureResponse{
@@ -213,6 +225,7 @@ func (handler) ParseBatchReport(request runnerplugin.ParseBatchReportRequest) (r
 	if err != nil {
 		return parsed, err
 	}
+	parsed.RequireFileResults = true
 	var report struct {
 		TestResults []struct {
 			FileName string `json:"name"`

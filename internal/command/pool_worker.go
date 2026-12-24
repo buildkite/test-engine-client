@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/buildkite/test-engine-client/v3/internal/api"
@@ -75,6 +76,9 @@ type poolSource struct {
 	lastAcquireDuration time.Duration // how long the last lease request took
 	// Background releases of idle prefetched leases; work joins them on exit.
 	releasing sync.WaitGroup
+	// Shared by all runners eligible for idle exit.
+	active *atomic.Int64
+	exit   <-chan struct{}
 }
 
 // poolLease is one Scheduler lease and its heartbeat. Ownership fields are
@@ -228,24 +232,10 @@ func (s *poolSource) outcome() error {
 	return s.err
 }
 
-func reportedTestKey(test runner.ReportedTest) string {
-	if test.TestCase.Identifier != "" {
-		return test.TestCase.Identifier
-	}
-	// Runners without test IDs, such as Jest, identify tests by file and name.
-	if test.TestCase.Scope != "" || test.TestCase.Name != "" {
-		return strings.Join([]string{test.Selector, test.TestCase.Scope, test.TestCase.Name}, "\x00")
-	}
-	if test.TestCase.Path != "" {
-		return test.TestCase.Path
-	}
-	return test.Location
-}
-
 func (s *poolSource) recordSettled(results *poolResults) {
 	tests, errored := results.settled()
 	for _, test := range tests {
-		s.reportedTests[reportedTestKey(test.test)] = test
+		s.reportedTests[test.test.Key()] = test
 	}
 	for _, attempt := range errored {
 		s.erroredWork[attempt.ID] = attempt
@@ -276,10 +266,33 @@ func poolSummary(sources []*poolSource) ([]poolReportedTest, []api.LeaseAttempt)
 		if order := strings.Compare(attemptSelector(a.entry), attemptSelector(b.entry)); order != 0 {
 			return order
 		}
-		return strings.Compare(reportedTestKey(a.test), reportedTestKey(b.test))
+		return strings.Compare(a.test.Key(), b.test.Key())
 	})
 	slices.SortFunc(errored, func(a, b api.LeaseAttempt) int { return strings.Compare(a.ID, b.ID) })
 	return failed, errored
+}
+
+func (s *poolSource) finishedLease() {
+	if s.active != nil {
+		s.active.Add(-1)
+	}
+}
+
+// Wake all polling runners together without cancelling their clean shutdown.
+func (s *poolSource) waitForPoll(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-s.exit:
+		s.mu.Lock()
+		s.reason = "plan_completed"
+		s.mu.Unlock()
+		return false
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func (s *poolSource) work(ctx context.Context, client poolScheduler, pool api.Pool, retries int) {
@@ -313,6 +326,7 @@ func (s *poolSource) work(ctx context.Context, client poolScheduler, pool api.Po
 			s.mu.Unlock()
 			if lost {
 				lease.stop()
+				s.finishedLease()
 				s.leaseLog.Printf("Prefetched lease %s was lost before dispatch; requesting another", lease.ID)
 				lease = nil
 			} else {
@@ -323,12 +337,8 @@ func (s *poolSource) work(ctx context.Context, client poolScheduler, pool api.Po
 			// Spread simultaneous workers' lease starts (and thus similarly sized
 			// batches' finishes) without holding a completed lease for a random delay.
 			// #nosec G404 -- lease jitter is not used for security.
-			timer := time.NewTimer(time.Duration(rand.IntN(250)) * time.Millisecond)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
+			if !s.waitForPoll(ctx, time.Duration(rand.IntN(250))*time.Millisecond) {
 				return
-			case <-timer.C:
 			}
 			debug.Printf("Requesting lease")
 			start := time.Now()
@@ -349,12 +359,8 @@ func (s *poolSource) work(ctx context.Context, client poolScheduler, pool api.Po
 				case "planning", "populating", "consuming":
 					// Keep one idle worker below a 10-empty-leases/minute job quota.
 					// Other workers may share that job's quota; 429s use the server reset.
-					timer := time.NewTimer(7 * time.Second)
-					select {
-					case <-ctx.Done():
-						timer.Stop()
+					if !s.waitForPoll(ctx, 7*time.Second) {
 						return
-					case <-timer.C:
 					}
 					continue
 				default:
@@ -366,7 +372,9 @@ func (s *poolSource) work(ctx context.Context, client poolScheduler, pool api.Po
 			s.leaseLog.Printf("Acquired lease %s (%d tests)", lease.ID, len(lease.Attempts))
 		}
 		var err error
-		if next, err = s.executeLease(ctx, client, pool, lease, retries); err != nil {
+		next, err = s.executeLease(ctx, client, pool, lease, retries)
+		s.finishedLease()
+		if err != nil {
 			s.stop(err)
 			return
 		}
@@ -390,6 +398,7 @@ func (s *poolSource) track(client poolScheduler, poolID string, lease api.Lease,
 // releaseUnused returns an undispatched prefetched lease to the pool. Failure
 // only delays its attempts until the lease expires, so it does not fail the job.
 func (s *poolSource) releaseUnused(client poolScheduler, poolID string, lease *poolLease, why string) {
+	defer s.finishedLease()
 	lease.stop()
 	s.mu.Lock()
 	owned, expires := lease.owned && time.Now().Before(lease.expires), lease.expires

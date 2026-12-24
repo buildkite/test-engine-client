@@ -47,8 +47,8 @@ func TestPytestRun_RetryCommand(t *testing.T) {
 	pytest := newPytest(t, RunnerConfig{
 		PersistentRunner: true,
 		TestCommand:      "pytest failed_test.py",
-		RetryTestCommand: "pytest",
-		ResultPath:       "result-passed.json",
+		RetryTestCommand: `sh -c 'cp result-passed.json "$1" && shift && exec pytest "$@"' sh '{{resultPath}}'`,
+		ResultPath:       filepath.Join(t.TempDir(), "report.json"),
 	})
 
 	testCases := []plan.TestCase{
@@ -67,8 +67,8 @@ func TestPytestRun_TestFailed(t *testing.T) {
 
 	pytest := newPytest(t, RunnerConfig{
 		PersistentRunner: true,
-		TestCommand:      "pytest",
-		ResultPath:       "result-failed.json",
+		TestCommand:      `sh -c 'cp result-failed.json "$1" && shift && exec pytest "$@"' sh '{{resultPath}}'`,
+		ResultPath:       filepath.Join(t.TempDir(), "report.json"),
 	})
 	testCases := []plan.TestCase{
 		{Path: "failed_test.py"},
@@ -234,10 +234,8 @@ func TestPytestRun_JUnit_TestPassed(t *testing.T) {
 	changeCwd(t, "./testdata/pytest")
 
 	pytest := newPytest(t, RunnerConfig{
-		// --junit-xml makes pytest results JUnit XML. The report that is
-		// read is the fixture at the result path.
-		TestCommand: "pytest --junit-xml=/dev/null",
-		ResultPath:  "result-passed.xml",
+		TestCommand: `sh -c 'cp result-passed.xml "$1" && shift && exec pytest --junit-xml=/dev/null "$@"' sh '{{resultPath}}'`,
+		ResultPath:  filepath.Join(t.TempDir(), "report.xml"),
 	})
 	testCases := []plan.TestCase{{Path: "test_sample.py"}}
 	result := NewRunResult([]plan.TestCase{})
@@ -274,10 +272,8 @@ func TestPytestRun_JUnit_TestFailed(t *testing.T) {
 	changeCwd(t, "./testdata/pytest")
 
 	pytest := newPytest(t, RunnerConfig{
-		// --junit-xml makes pytest results JUnit XML. The report that is
-		// read is the fixture at the result path.
-		TestCommand: "pytest --junit-xml=/dev/null",
-		ResultPath:  "result-failed.xml",
+		TestCommand: `sh -c 'cp result-failed.xml "$1" && shift && exec pytest --junit-xml=/dev/null "$@"' sh '{{resultPath}}'`,
+		ResultPath:  filepath.Join(t.TempDir(), "report.xml"),
 	})
 	testCases := []plan.TestCase{{Path: "failed_test.py"}}
 	result := NewRunResult([]plan.TestCase{})

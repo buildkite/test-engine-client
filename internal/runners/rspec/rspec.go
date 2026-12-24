@@ -14,7 +14,7 @@ import (
 	"github.com/kballard/go-shellquote"
 )
 
-type handler struct{}
+type handler struct{ runnerplugin.BatchMatcher }
 
 // New returns the RSpec handler.
 func New() runnerplugin.Handler { return handler{} }
@@ -22,8 +22,23 @@ func New() runnerplugin.Handler { return handler{} }
 var (
 	_ runnerplugin.ExampleDiscoverer  = handler{}
 	_ runnerplugin.AttemptInterpreter = handler{}
-	_ runnerplugin.BatchReportParser  = handler{}
+	_ runnerplugin.PoolRunner         = handler{}
 )
+
+func (handler) PoolSupport() runnerplugin.PoolSupport {
+	return runnerplugin.PoolSupport{Persistent: true, ReportFormats: []string{"rspec-json"}}
+}
+
+func (h handler) MatchTest(d runnerplugin.TestCase, test runnerplugin.BatchTest, retry bool) runnerplugin.Match {
+	// Retry IDs come from the previous report, so descriptions needn't be unique.
+	if retry && d.Format == runnerplugin.FormatExample && d.Identifier != "" && test.TestCase.Identifier != "" {
+		if strings.TrimPrefix(d.Identifier, "./") == test.TestCase.Identifier {
+			return runnerplugin.DirectMatch
+		}
+		return runnerplugin.NoMatch
+	}
+	return h.BatchMatcher.MatchTest(d, test, retry)
+}
 
 func (handler) Configure(request runnerplugin.ConfigureRequest) (runnerplugin.ConfigureResponse, error) {
 	c := request.Config

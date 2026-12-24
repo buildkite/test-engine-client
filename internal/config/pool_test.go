@@ -41,6 +41,29 @@ func TestValidatePoolPlanIdentity(t *testing.T) {
 	}
 }
 
+func TestPoolPlanSplitByExample(t *testing.T) {
+	for _, tc := range []struct{ runner, wantError string }{
+		{"jest", ""},
+		{"pytest", ""},
+		{"rspec", ""},
+		{"playwright", "split by example is not supported for Playwright pools"},
+		{"vitest", "split by example is not supported for Vitest pools"},
+	} {
+		t.Run(tc.runner, func(t *testing.T) {
+			c := New()
+			c.AccessToken, c.OrganizationSlug, c.SuiteSlug = "header.payload.signature", "acme", "suite"
+			c.PoolKey, c.BuildID, c.PipelineSlug = "pool", "build", "pipeline"
+			c.TestRunner, c.SplitByExample = tc.runner, true
+			err := c.ValidateForPoolPlan()
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestValidatePoolExecAndConsumeRunners(t *testing.T) {
 	for _, tc := range []struct {
 		name, command, runner, resultPath, wantError string
