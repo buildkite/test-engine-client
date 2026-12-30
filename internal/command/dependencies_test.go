@@ -334,7 +334,7 @@ process.exitCode = retry || process.env.JEST_REPORT_MODE === 'skipped' ? 0 : 1
 	}{
 		{"passes on retry", 1, 202, "BUILDKITE_SOURCE", "schedule"},
 		{"rejection preserves failure", 0, 403, "", ""},
-		{"rejection preserves success", 1, 400, "", ""},
+		{"PR rejection preserves success", 1, 403, "BUILDKITE_PULL_REQUEST", "12"},
 		{"all skipped", 0, 0, "JEST_REPORT_MODE", "skipped"},
 		{"all unknown", 0, 0, "JEST_REPORT_MODE", "missing"},
 		{"recording disabled", 0, 0, "BUILDKITE_TEST_ENGINE_UPLOAD_DEPENDENCIES", ""},
@@ -342,7 +342,7 @@ process.exitCode = retry || process.env.JEST_REPORT_MODE === 'skipped' ? 0 : 1
 		{"no OIDC", 0, 0, "BUILDKITE_TEST_ENGINE_OIDC", "false"},
 		{"missing job ID", 0, 0, "BUILDKITE_JOB_ID", ""},
 		{"host checkout path in a container", 0, 202, "BUILDKITE_BUILD_CHECKOUT_PATH", "/var/lib/buildkite-agent/builds/agent/org/pipeline"},
-		{"PR", 0, 0, "BUILDKITE_PULL_REQUEST", "12"},
+		{"PR", 0, 202, "BUILDKITE_PULL_REQUEST", "12"},
 		{"tag", 0, 0, "BUILDKITE_TAG", "v1"},
 		{"manual", 0, 0, "BUILDKITE_SOURCE", "ui"},
 	} {

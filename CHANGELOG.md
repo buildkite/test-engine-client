@@ -1,9 +1,12 @@
 # Changelog
 ## Unreleased
+- Track `.browserslistrc` by default so changes to Babel's browser targets can rerun Jest tests.
+- Speed up Jest dependency fingerprinting on large checkouts without changing which tests run.
+- Fall back to the full suite when a plan contains a null task. `bktest plan` also falls back when a plan assigns tests without specifying how many jobs to run.
 - Let idle `bktest pool run` jobs finish early when Test Scheduler says the pool no longer needs them.
 - Add experimental `--selection-strategy result_history` to `bktest run` and `bktest plan` to skip tests that previously passed with the same inputs.
 - Fix stale test results when a test command exits without writing a new report.
-- Upload [Jest dependencies](./docs/jest.md#upload-dependencies) to Test Engine. The experimental `BUILDKITE_TEST_ENGINE_RECORD_DEPENDENCIES` is now `BUILDKITE_TEST_ENGINE_UPLOAD_DEPENDENCIES`.
+- Upload [Jest dependencies](./docs/jest.md#upload-dependencies) to Test Engine, including from eligible pull request builds. The experimental `BUILDKITE_TEST_ENGINE_RECORD_DEPENDENCIES` is now `BUILDKITE_TEST_ENGINE_UPLOAD_DEPENDENCIES`.
 
 ## 3.10.0 - 2026-12-17
 - Highlight failed tests instead of skipped tests in Buildkite job logs and keep failures from separate `bktest` runs in the same job distinct.

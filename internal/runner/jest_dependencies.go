@@ -105,7 +105,7 @@ func (s *snapshot) defaultJestFileKeys(root string) []string {
 	patterns := []string{"**/.babelrc*", "**/.babelignore"}
 	files := []string{
 		"package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock",
-		"pnpm-lock.yaml", "bun.lock", "bun.lockb", ".babelrc", ".babelignore",
+		"pnpm-lock.yaml", "bun.lock", "bun.lockb", ".babelrc", ".babelignore", ".browserslistrc",
 	}
 	for dir = filepath.ToSlash(dir); ; dir = path.Dir(dir) {
 		for _, name := range files {

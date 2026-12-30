@@ -1329,46 +1329,50 @@ func TestFetchOrCreateTestPlan_CachedPlan(t *testing.T) {
 }
 
 func TestFetchOrCreateTestPlan_PlanError(t *testing.T) {
-	files := []string{"apple", "banana", "cherry", "mango"}
-	TestRunner := runner.NewRspec(runner.RunnerConfig{})
+	for name, response := range map[string]string{
+		"empty-tasks": `{"tasks":{}}`,
+		"null-task":   planWithNullTask,
+	} {
+		t.Run(name, func(t *testing.T) {
+			svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, response)
+			}))
+			defer svr.Close()
 
-	// mock server to return an error plan
-	response := `{
-	"tasks": {}
-}`
+			getStderr := captureStderr(t)
+			cfg := config.Config{Parallelism: 2, Identifier: "identifier", ServerBaseURL: svr.URL}
+			client := api.NewClient(api.ClientConfig{ServerBaseURL: svr.URL})
+			files := []string{"apple", "banana", "cherry", "mango"}
+
+			got, raw, err := fetchOrCreateTestPlan(t.Context(), client, &cfg, files, runner.NewRspec(runner.RunnerConfig{}))
+			stderr := getStderr()
+			require.NoError(t, err)
+			assert.Nil(t, raw)
+			assert.Equal(t, plan.CreateFallbackPlan(files, 2), got)
+			assert.Contains(t, stderr, "Test Engine API failed to generate a plan")
+		})
+	}
+}
+
+func TestRun_PlanWithoutParallelism(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("tests.txt", []byte("apple\nbanana\n"), 0600))
 	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, response)
+		fmt.Fprint(w, planWithoutParallelism)
 	}))
 	defer svr.Close()
+	cfg := getConfig()
+	cfg.ServerBaseURL = svr.URL
+	cfg.Parallelism = 1
+	cfg.TestRunner = "custom"
+	cfg.TestCommand = `sh -c 'echo "$@" > ran' sh {{testExamples}}`
 
 	getStderr := captureStderr(t)
-
-	ctx := context.Background()
-	cfg := config.Config{
-		NodeIndex:     0,
-		Parallelism:   2,
-		Identifier:    "identifier",
-		Branch:        "tat-123/my-cool-feature",
-		ServerBaseURL: svr.URL,
-	}
-	apiClient := api.NewClient(api.ClientConfig{
-		ServerBaseURL: cfg.ServerBaseURL,
-	})
-
-	// we want the function to return a fallback plan
-	want := plan.CreateFallbackPlan(files, cfg.Parallelism)
-
-	got, raw, err := fetchOrCreateTestPlan(ctx, apiClient, &cfg, files, TestRunner)
-	if err != nil {
-		t.Errorf("fetchOrCreateTestPlan(ctx, %v, %v) error = %v", cfg, files, err)
-	}
-	assert.Nil(t, raw)
-	if diff := cmp.Diff(got, want); diff != "" {
-		t.Errorf("fetchOrCreateTestPlan(ctx, %v, %v) diff (-got +want):\n%s", cfg, files, diff)
-	}
-
-	stderr := getStderr()
-	assert.Contains(t, stderr, "Test Engine API failed to generate a plan")
+	require.NoError(t, Run(t.Context(), cfg, "tests.txt"))
+	require.NotContains(t, getStderr(), "Falling back to non-intelligent splitting")
+	ran, err := os.ReadFile("ran")
+	require.NoError(t, err)
+	assert.Equal(t, "apple\n", string(ran))
 }
 
 // A selection that matched no tests also has empty tasks, but its selection

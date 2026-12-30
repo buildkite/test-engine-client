@@ -164,6 +164,10 @@ func planOut(ctx context.Context, cfg *config.Config, testTargets []string, apiC
 	// server's actual response. We warn on stderr, but not via warnErrorPlan:
 	// that appends a "falling back to non-intelligent splitting" notice, which
 	// is untrue here since we emit the server's plan rather than a fallback.
+	if invalidPlanStructure(testPlan) {
+		fmt.Fprintln(os.Stderr, "⚠️ The Test Engine API returned an invalid plan.")
+		return writeIndentedJSON(out, raw)
+	}
 	if emptyPlan(cfg, testPlan) {
 		fmt.Fprintln(os.Stderr, "⚠️ The Test Engine API returned an empty plan.")
 	}
@@ -294,6 +298,30 @@ func handlePlanError(cfg *config.Config, err error) error {
 	return handleError(err)
 }
 
+func invalidPlanStructure(p plan.TestPlan) bool {
+	if hasNullTask(p) {
+		return true
+	}
+	if p.Parallelism > 0 {
+		return false
+	}
+	for _, task := range p.Tasks {
+		if len(task.Tests) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNullTask(p plan.TestPlan) bool {
+	for _, task := range p.Tasks {
+		if task == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // Empty shards alone don't establish that selection succeeded.
 func emptyPlan(cfg *config.Config, p plan.TestPlan) bool {
 	if p.SelectedNothing() {
@@ -319,7 +347,7 @@ func createTestPlan(ctx context.Context, cfg *config.Config, testTargets []strin
 		return makeFallbackPlan(cfg), err
 	}
 
-	if emptyPlan(cfg, testPlan) {
+	if invalidPlanStructure(testPlan) || emptyPlan(cfg, testPlan) {
 		warnErrorPlan()
 		return makeFallbackPlan(cfg), nil
 	}
