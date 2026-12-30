@@ -55,6 +55,7 @@ type snapshot struct {
 	globalEnv []string
 	globFS    *globFilesystem
 	globPaths func() ([]string, error)
+	repoMocks map[string][]string
 }
 
 func newSnapshot(root, command string) *snapshot {
@@ -225,6 +226,63 @@ func (g *globFilesystem) ReadDir(name string) ([]fs.DirEntry, error) {
 	return dir.entries, dir.err
 }
 
+const globSpecial = `*?[]{}\,`
+
+func repoMockName(pattern string) string {
+	name, prefixed := strings.CutPrefix(pattern, "**/__mocks__/")
+	name, suffixed := strings.CutSuffix(name, "{.*,/index.*}")
+	if !prefixed || !suffixed {
+		return ""
+	}
+	var literal strings.Builder
+	literal.Grow(len(name))
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c == '\\':
+			i++
+			if i == len(name) || !strings.ContainsRune(`\*?[]{}~`, rune(name[i])) {
+				return ""
+			}
+			c = name[i]
+		case c >= utf8.RuneSelf || strings.ContainsRune(globSpecial, rune(c)):
+			return ""
+		}
+		literal.WriteByte(c)
+	}
+	return literal.String()
+}
+
+func (s *snapshot) mockPaths(name string, paths []string) []string {
+	if s.repoMocks == nil {
+		s.repoMocks = make(map[string][]string)
+		const marker = "/__mocks__/"
+		for _, path := range paths {
+			// A path under nested mock directories can satisfy more than one name.
+			for rest := "/" + path; ; {
+				i := strings.Index(rest, marker)
+				if i < 0 {
+					break
+				}
+				rest = rest[i+len(marker)-1:]
+				tail := rest[1:]
+				base := strings.LastIndexByte(tail, '/') + 1
+				for i, c := range []byte(tail[base:]) {
+					if c == '.' {
+						key := tail[:base+i]
+						s.repoMocks[key] = append(s.repoMocks[key], path)
+					}
+				}
+				if base > 0 && strings.HasPrefix(tail[base:], "index.") {
+					key := tail[:base-1]
+					s.repoMocks[key] = append(s.repoMocks[key], path)
+				}
+			}
+		}
+	}
+	return s.repoMocks[name]
+}
+
 // Return the matches too so global config files can be hashed without a second walk.
 func (s *snapshot) glob(pattern string) (string, []string) {
 	// The recorder uses forward slashes and backslash escapes on every OS.
@@ -240,7 +298,6 @@ func (s *snapshot) glob(pattern string) (string, []string) {
 			return paths, err
 		})
 	}
-	const globSpecial = `*?[]{}\,`
 	folder, rest, recursive := strings.Cut(pattern, "/**/")
 	if suffix, ok := strings.CutPrefix(pattern, "**/"); ok {
 		folder, rest, recursive = "", suffix, true
@@ -259,6 +316,11 @@ func (s *snapshot) glob(pattern string) (string, []string) {
 			// A scoped walk ignores unrelated errors and can resolve differently spelled roots.
 			matches, err = s.walkGlob(p, true)
 		} else {
+			if err == nil && prefix == "" {
+				if name := repoMockName(pattern); name != "" {
+					paths = s.mockPaths(name, paths)
+				}
+			}
 			// Skip paths without the initial ASCII literal before running the matcher.
 			literal := rest
 			if i := strings.IndexFunc(rest, func(r rune) bool { return r >= utf8.RuneSelf || strings.ContainsRune(globSpecial, r) }); i >= 0 {

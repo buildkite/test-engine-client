@@ -70,12 +70,11 @@ func limitJestRecordingToUploads(cfg *config.Config) {
 		return
 	}
 	source := os.Getenv("BUILDKITE_SOURCE")
-	pr := os.Getenv("BUILDKITE_PULL_REQUEST")
 	if cfg.OIDC && cfg.JobID != "" && (source == "webhook" || source == "schedule") &&
-		os.Getenv("BUILDKITE_TAG") == "" && (pr == "" || pr == "false") {
+		os.Getenv("BUILDKITE_TAG") == "" {
 		return
 	}
-	fmt.Fprintln(os.Stderr, "bktest: not uploading Jest dependencies: only push and scheduled builds with OIDC upload, not pull requests or tags")
+	fmt.Fprintln(os.Stderr, "bktest: not uploading Jest dependencies: uploads require a webhook or scheduled build with job OIDC and no tag")
 	if cfg.TestProcessEnv == nil {
 		cfg.TestProcessEnv = make(map[string]string)
 	}

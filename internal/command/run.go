@@ -753,7 +753,7 @@ func fetchOrCreateTestPlan(ctx context.Context, apiClient *api.Client, cfg *conf
 		return plan.CreateFallbackPlan(testTargets, cfg.Parallelism), nil, nil
 	}
 
-	if emptyPlan(cfg, resolved) {
+	if hasNullTask(resolved) || emptyPlan(cfg, resolved) {
 		warnErrorPlan()
 		return plan.CreateFallbackPlan(testTargets, cfg.Parallelism), nil, nil
 	}
